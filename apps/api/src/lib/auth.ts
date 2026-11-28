@@ -40,6 +40,14 @@ declare module "fastify" {
     /** preHandler that requires a valid Supabase JWT. */
     authenticate: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
   }
+  interface FastifyContextConfig {
+    /**
+     * With ADMIN_MFA=required, the route still answers a role holder whose
+     * session has not passed a second factor: what the site reads to learn
+     * who is signed in, before it asks for the factor.
+     */
+    beforeSecondFactor?: boolean;
+  }
   interface FastifyRequest {
     user: AuthUser;
     token: string;
@@ -402,7 +410,9 @@ export default fp(async (app) => {
     req.user = user;
     req.supabase = clientForToken(token);
 
-    // A role holder's session must still stand (see Sessions above).
+    // A role holder's session must still stand (see Sessions above) and,
+    // with ADMIN_MFA=required, have passed a second factor: on every route
+    // but the ones that say they answer before it.
     const key = sessionKey(user, decoded.claims);
     sessionKeys.set(req, key);
     const { isAdmin, isSuperAdmin } = await getRoles(req);
@@ -410,6 +420,18 @@ export default fp(async (app) => {
       const stands = await sessionStands(key, token);
       if (stands === "unavailable") return authUnavailable(reply);
       if (!stands) return invalidSession(reply);
+      if (
+        config.ADMIN_MFA === "required" &&
+        user.aal !== "aal2" &&
+        !req.routeOptions.config.beforeSecondFactor
+      ) {
+        forbidden(
+          reply,
+          "Une double authentification est requise pour accéder à l'administration.",
+          "mfa_required",
+        );
+        return;
+      }
     }
     req.token = token;
   });
@@ -470,16 +492,6 @@ export function invalidateRoles(userId: string): void {
   roles.delete(userId);
 }
 
-/** With ADMIN_MFA=required, 403 `mfa_required` unless the session passed a second factor. */
-function secondFactorPassed(req: FastifyRequest, reply: FastifyReply): boolean {
-  if (config.ADMIN_MFA !== "required" || req.user.aal === "aal2") return true;
-  return forbidden(
-    reply,
-    "Une double authentification est requise pour accéder à l'administration.",
-    "mfa_required",
-  );
-}
-
 /**
  * 403 unless the caller has the admin or super_admin role. Required on every
  * mutation route: the legacy `auditions` RLS policies allow ANY authenticated
@@ -489,7 +501,7 @@ function secondFactorPassed(req: FastifyRequest, reply: FastifyReply): boolean {
 export async function requireAdmin(req: FastifyRequest, reply: FastifyReply): Promise<boolean> {
   const { isAdmin, isSuperAdmin } = await getRoles(req);
   if (!isAdmin && !isSuperAdmin) return forbidden(reply, "Accès non autorisé", "forbidden");
-  return secondFactorPassed(req, reply);
+  return true;
 }
 
 /** 403 unless the caller is a super admin. */
@@ -499,5 +511,5 @@ export async function requireSuperAdmin(
 ): Promise<boolean> {
   const { isSuperAdmin } = await getRoles(req);
   if (!isSuperAdmin) return forbidden(reply, "Accès non autorisé", "forbidden");
-  return secondFactorPassed(req, reply);
+  return true;
 }

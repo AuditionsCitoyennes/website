@@ -12,7 +12,7 @@ import { FakeDb, SUPABASE_URL, fakeEnv, fakeToken, installFakes } from "../testi
 // a published key is checked here; the two checks that need Supabase Auth
 // (the legacy shared secret, a key id not seen yet) are counted per visitor
 // when they fail; a role holder's session is confirmed with Auth once a
-// minute; and, with ADMIN_MFA=required, the admin routes need a second factor.
+// minute; and, with ADMIN_MFA=required, a role holder needs a second factor.
 
 const cacheDir = await mkdtemp(join(tmpdir(), "ac-auth-tokens-"));
 fakeEnv(cacheDir, { ADMIN_MFA: "required" });
@@ -36,6 +36,7 @@ const roles = () => [
   { user_id: ADMIN, role: "admin" },
 ];
 db.rpcs.get_pending_registrations = () => [];
+db.rpcs.get_user_roles_with_details = () => [];
 
 // ---- Supabase Auth's published keys, and what is asked of Auth ---------------
 
@@ -510,6 +511,9 @@ test("ADMIN_MFA=required: a role holder needs a session that passed a second fac
   for (const [who, url] of [
     [ADMIN, "/api/auditions/admin/list"],
     [SUPER, "/api/admin/registrations"],
+    // A route that leaves its answer to the database's own rules.
+    [ADMIN, "/api/admin/roles"],
+    [SUPER, "/api/admin/roles"],
   ] as const) {
     for (const token of [signed(who), fakeToken(who)]) {
       const res = await ask(token, url);
@@ -523,6 +527,33 @@ test("ADMIN_MFA=required: a role holder needs a session that passed a second fac
   // An account without a role is told so, whatever its factors.
   const stranger = await ask(signed(PENDING, { aal: "aal2" }), "/api/auditions/admin/list");
   assert.equal(stranger.json().code, "forbidden");
-  // Its own account stays reachable to a password-only session.
+  // Who is signed in stays readable to a password-only session, as a HEAD too.
   assert.equal((await ask(signed(ADMIN))).statusCode, 200);
+  const head = await app.inject({
+    method: "HEAD",
+    url: "/api/me",
+    remoteAddress: `10.7.0.${++visitor}`,
+    headers: { authorization: `Bearer ${signed(SUPER)}` },
+  });
+  assert.equal(head.statusCode, 200);
+  // Deleting the account is not: 403 before anything is asked of Auth's admin API.
+  for (const who of [ADMIN, SUPER]) {
+    const res = await app.inject({
+      method: "DELETE",
+      url: "/api/me",
+      remoteAddress: `10.7.0.${++visitor}`,
+      headers: { authorization: `Bearer ${signed(who)}` },
+    });
+    assert.equal(res.statusCode, 403, who);
+    assert.equal(res.json().code, "mfa_required", who);
+  }
+  assert.ok(!db.requests.some((r) => r.url.pathname.startsWith("/auth/v1/admin/")));
+  // An account without a role deletes its own with its password alone.
+  const mine = await app.inject({
+    method: "DELETE",
+    url: "/api/me",
+    remoteAddress: `10.7.0.${++visitor}`,
+    headers: { authorization: `Bearer ${signed(PENDING)}` },
+  });
+  assert.notEqual(mine.statusCode, 403);
 });

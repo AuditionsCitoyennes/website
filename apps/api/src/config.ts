@@ -186,9 +186,9 @@ const schema = z
     // (EMAIL_MODE outbox or log): the form would otherwise send up to 30,000
     // real emails a day to typed addresses.
     RATE_LIMITS: z.enum(["normal", "relaxed"]).default("normal"),
-    // "required": the admin routes answer only a session that passed a second
-    // factor (aal2); the others are told `mfa_required`. Off until every
-    // admin has enrolled one.
+    // "required": an account that holds a role is answered only when its
+    // session passed a second factor (aal2), GET /api/me apart; otherwise it
+    // is told `mfa_required`. Off until every admin has enrolled one.
     ADMIN_MFA: z.preprocess(emptyAsUnset, z.enum(["off", "required"]).default("off")),
     // Cloudflare Turnstile's secret key: set, the public « Témoigner » form
     // is accepted only with a captcha token (lib/captcha.ts). Empty: no captcha.

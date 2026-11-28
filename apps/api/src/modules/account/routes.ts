@@ -37,18 +37,23 @@ export function signedInRecently(user: AuthUser, now = Date.now()): boolean {
 }
 
 export default async function meRoutes(app: FastifyInstance) {
-  // Current user + role flags.
-  app.get("/", { preHandler: app.authenticate }, async (req) => {
-    const roles = await getRoles(req);
-    return {
-      user: {
-        id: req.user.id,
-        email: req.user.email,
-        metadata: req.user.user_metadata,
-      },
-      ...roles,
-    };
-  });
+  // Current user + role flags. Answered before the second factor: the site
+  // reads here that the account holds a role, then asks for the factor.
+  app.get(
+    "/",
+    { preHandler: app.authenticate, config: { beforeSecondFactor: true } },
+    async (req) => {
+      const roles = await getRoles(req);
+      return {
+        user: {
+          id: req.user.id,
+          email: req.user.email,
+          metadata: req.user.user_metadata,
+        },
+        ...roles,
+      };
+    },
+  );
 
   // Delete the caller's own account. The old app could only clean up roles
   // client-side; with the service role we actually delete the auth user.
