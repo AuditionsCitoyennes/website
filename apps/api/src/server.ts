@@ -98,11 +98,24 @@ export function buildServer() {
     // A client that stops sending halfway is dropped after 30 s instead of
     // holding its socket; keep-alive outlives the proxies' idle timeout (a
     // socket the proxy still believes open must not be closed under it); and
-    // a socket on which nothing moves for two minutes — an answer its client
-    // does not read — is closed.
+    // a socket on which nothing moves is looked at every minute (see the
+    // "timeout" listener below).
     requestTimeout: 30_000,
     keepAliveTimeout: 65_000,
-    connectionTimeout: 120_000,
+    connectionTimeout: 60_000,
+  });
+  // A socket on which nothing moved for its time is closed, unless a request
+  // on it is still being worked on with nothing sent yet (a slow handler is
+  // not cut). So an answer its client does not read is closed within two
+  // minutes: Node allows a write one more period when bytes moved since it
+  // began.
+  const working = new WeakSet<object>();
+  app.addHook("onRequest", (req, _reply, done) => {
+    if (req.raw.socket) working.add(req.raw.socket);
+    done();
+  });
+  app.server.on("timeout", (socket) => {
+    if (!working.has(socket)) socket.destroy();
   });
   // Once a minute, how many log lines were dropped, if any.
   const droppedTimer = setInterval(() => {
@@ -166,7 +179,9 @@ export function buildServer() {
   });
   // Every answer: its type is the one it states, and nothing keeps it unless
   // its route said how (the cached public reads set their own rule).
-  app.addHook("onSend", (_req, reply, payload, done) => {
+  app.addHook("onSend", (req, reply, payload, done) => {
+    // From here the request's socket is written to: no longer "being worked on".
+    if (req.raw.socket) working.delete(req.raw.socket);
     reply.header("X-Content-Type-Options", "nosniff");
     if (!reply.hasHeader("Cache-Control")) reply.header("Cache-Control", "no-store");
     done(null, payload);

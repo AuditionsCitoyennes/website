@@ -1,4 +1,6 @@
 import { strict as assert } from "node:assert";
+import { connect, type Socket } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { after, before, test } from "node:test";
 import type { FastifyInstance, FastifyRequest } from "fastify";
@@ -23,6 +25,10 @@ globalThis.fetch = (async () => Response.json([])) as typeof fetch;
 
 const PG_TEXT = 'new row violates row-level security policy for table "testimonies"';
 
+/** What the handler of /t/slow waits for. */
+let answerSlow: (value: { ok: boolean }) => void = () => {};
+const slow = new Promise<{ ok: boolean }>((resolve) => (answerSlow = resolve));
+
 let app: FastifyInstance;
 before(async () => {
   const { buildServer } = await import("./server");
@@ -39,6 +45,7 @@ before(async () => {
   app.register(async (routes) => {
     routes.get("/t/big", async () => ({ padding: "x".repeat(4096) }));
   });
+  app.get("/t/slow", () => slow);
   app.get("/t/kept", async (_req, reply) =>
     reply.header("Cache-Control", "public, max-age=60").send({ ok: true }),
   );
@@ -217,4 +224,32 @@ test("an audition by its id: 120 requests a minute per visitor; its testimony pa
   );
   const pages = await app.inject({ url: `${url}/testimonies`, remoteAddress: "10.9.2.1" });
   assert.notEqual(pages.statusCode, 429);
+});
+
+test("a socket's time running out: a request still being worked on is kept, an idle or answered one is closed", async () => {
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  const { port } = app.server.address() as { port: number };
+  const accepted: Socket[] = [];
+  app.server.on("connection", (socket) => accepted.push(socket));
+  const client = connect(port, "127.0.0.1");
+  let received = "";
+  let closed = false;
+  client.on("data", (chunk) => (received += chunk));
+  client.on("close", () => (closed = true));
+  client.write("GET /t/slow HTTP/1.1\r\nHost: api.test\r\n\r\n");
+  await sleep(100);
+
+  // Nothing sent yet, the handler at work: the socket's time running out changes nothing.
+  app.server.emit("timeout", accepted[0]);
+  await sleep(50);
+  assert.equal(closed, false);
+  answerSlow({ ok: true });
+  await sleep(100);
+  assert.match(received, /^HTTP\/1\.1 200/);
+  assert.match(received, /\{"ok":true\}$/);
+
+  // Answered: the same socket, with nothing more to do, is closed when its time runs out.
+  app.server.emit("timeout", accepted[0]);
+  await sleep(100);
+  assert.equal(closed, true);
 });
