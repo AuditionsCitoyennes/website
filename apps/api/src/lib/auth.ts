@@ -318,6 +318,28 @@ async function sessionStands(key: string, token: string): Promise<boolean | "una
   }
 }
 
+/** The session key of each authenticated request. */
+const sessionKeys = new WeakMap<FastifyRequest, string>();
+
+/**
+ * Asks Auth now, whatever was remembered, whether the caller's session still
+ * stands: for the few acts a token alone must not carry (deleting the
+ * account). Answers the request when it does not (false): 401 once the
+ * session ended, 503 when Auth did not say.
+ */
+export async function requireStandingSession(
+  req: FastifyRequest,
+  reply: FastifyReply,
+): Promise<boolean> {
+  const key = sessionKeys.get(req) ?? "";
+  sessions.delete(key);
+  const stands = await sessionStands(key, req.token);
+  if (stands === true) return true;
+  if (stands === "unavailable") authUnavailable(reply);
+  else invalidSession(reply);
+  return false;
+}
+
 export default fp(async (app) => {
   app.decorateRequest("user", null as unknown as AuthUser);
   app.decorateRequest("token", "");
@@ -356,9 +378,10 @@ export default fp(async (app) => {
     req.supabase = clientForToken(token);
 
     // A role holder's session must still stand (see Sessions above).
+    const key = sessionKey(user, decoded.claims);
+    sessionKeys.set(req, key);
     const { isAdmin, isSuperAdmin } = await getRoles(req);
     if (isAdmin || isSuperAdmin) {
-      const key = sessionKey(user, decoded.claims);
       if (askedAuth) rememberSession(key, false);
       const stands = await sessionStands(key, token);
       if (stands === "unavailable") return authUnavailable(reply);

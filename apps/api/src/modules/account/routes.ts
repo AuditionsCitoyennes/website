@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { getRoles, invalidateRoles, type AuthUser } from "../../lib/auth";
+import { getRoles, invalidateRoles, requireStandingSession, type AuthUser } from "../../lib/auth";
 import { adminClient } from "../../lib/supabase";
 import { hasServiceRole } from "../../config";
 import { logAudit } from "../../lib/audit";
@@ -44,8 +44,10 @@ export default async function meRoutes(app: FastifyInstance) {
       });
     }
 
-    // A session token alone is not enough: the person signed in (password,
-    // Google, second factor…) within the last minutes.
+    // A session token alone is not enough: its session still stands for
+    // Auth, asked now, and the person signed in (password, Google, second
+    // factor…) within the last minutes.
+    if (!(await requireStandingSession(req, reply))) return reply;
     if (!signedInRecently(req.user)) {
       return reply.code(401).send({
         error: "Reconnectez-vous pour confirmer la suppression de votre compte.",

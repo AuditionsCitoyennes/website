@@ -382,6 +382,33 @@ test("a role removed past the API is honoured for 10 seconds at most", async () 
   assert.equal((await ask(token)).json().isSuperAdmin, false);
 });
 
+test("deleting one's account asks Auth about the session there and then, role or not", async () => {
+  const remove = (token: string) =>
+    app.inject({
+      method: "DELETE",
+      url: "/api/me",
+      headers: { authorization: `Bearer ${token}` },
+      remoteAddress: `10.7.5.${++visitor}`,
+    });
+  const token = signed(PENDING);
+  // An account without a role: its reads do not ask Auth.
+  assert.equal((await ask(token)).statusCode, 200);
+  assert.equal(auth.userCalls, 0);
+  // Its session ended since: the deletion is refused, the account kept.
+  db.users = { ...everyone(), [PENDING]: undefined as never };
+  const ended = await remove(token);
+  assert.equal(ended.statusCode, 401);
+  assert.equal(ended.json().code, "invalid_session");
+  assert.equal(auth.userCalls, 1);
+  // Auth not answering: 503, never a deletion on the token's word alone.
+  db.users = everyone();
+  auth.down = true;
+  const unsure = await remove(signed(PENDING));
+  assert.equal(unsure.statusCode, 503);
+  assert.equal(unsure.json().code, "auth_unavailable");
+  assert.ok(!db.requests.some((r) => r.url.pathname.startsWith("/auth/v1/admin/")));
+});
+
 // ---- ADMIN_MFA=required ---------------------------------------------------------------
 
 test("ADMIN_MFA=required: the admin routes need a session that passed a second factor", async () => {
