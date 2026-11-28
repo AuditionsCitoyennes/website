@@ -226,6 +226,9 @@ function refreshJwks(): Promise<void> {
   return jwksInFlight;
 }
 
+/** Whether the key set held was read at `time` or later. */
+const readSince = (time: number) => jwks !== null && jwks.at >= time;
+
 type KeyAnswer = { key: Jwk } | { refused: "unknown" | "unavailable" } | { waitMs: number };
 
 /**
@@ -241,23 +244,21 @@ async function signingKey(kid: string, req: FastifyRequest): Promise<KeyAnswer> 
   if (held && jwks && jwks.at + JWKS_TTL_MS > now) return { key: held };
   if (!held && (unknownKids.get(kid) ?? 0) > now) return { refused: "unknown" };
 
-  let read = false;
   if (jwksInFlight) {
     // A read under way answers everyone waiting on it.
     await jwksInFlight;
-    read = true;
   } else if (now - jwksAskedAt >= JWKS_RETRY_MS) {
     // A known key past its time is not the visitor's doing: only an unknown id counts.
     const check = held ? null : takeCostlyCheck(req);
     if (check && "waitMs" in check) return check;
     await refreshJwks();
-    read = true;
-    if (check && find()) check.passed();
+    // Neither is a set Auth did not give.
+    if (check && (find() || !readSince(now))) check.passed();
   }
   const key = find();
   if (key) return { key };
   if (!jwks) return { refused: "unavailable" };
-  if (read) {
+  if (readSince(now)) {
     unknownKids.delete(kid);
     unknownKids.set(kid, now + UNKNOWN_KID_MS);
     while (unknownKids.size > UNKNOWN_KIDS_MAX) {

@@ -257,6 +257,23 @@ test("Auth unreachable: the keys held are kept past their time, and asked for ag
   assert.equal(auth.jwksCalls, 4);
 });
 
+test("an unknown key id while Auth does not answer is neither remembered nor counted", async () => {
+  await ask(signed(PENDING));
+  const from = "10.7.4.1";
+  const stranger = signed(PENDING, {}, other);
+  auth.down = true;
+  for (let i = 0; i < 25; i++) {
+    pass(11);
+    assert.equal((await ask(stranger, "/api/me", from)).statusCode, 401);
+  }
+  // Auth back, the key published: taken at the next read, and the visitor was not limited.
+  auth.down = false;
+  auth.keys = [current.jwk, other.jwk];
+  pass(11);
+  assert.equal((await ask(stranger, "/api/me", from)).statusCode, 200);
+  assert.equal((await ask(fakeToken(PENDING), "/api/me", from)).statusCode, 200);
+});
+
 // ---- The checks that ask Auth, counted per visitor ----------------------------------
 
 test("a token signed with the shared secret is vouched for by Auth, one call each", async () => {
