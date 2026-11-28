@@ -13,10 +13,10 @@ function isLocalHost(hostname: string): boolean {
   );
 }
 
-/** The host of a URL, "" when it is not one. */
+/** The host of a URL, without the dot a fully qualified name may end with; "" when it is not one. */
 function hostOf(url: string | undefined): string {
   try {
-    return new URL(url ?? "").hostname;
+    return new URL(url ?? "").hostname.replace(/\.$/, "");
   } catch {
     return "";
   }
@@ -122,11 +122,13 @@ const schema = z
     // Shared with the site's own proxy (the Cloudflare Worker in front of the
     // web app, apps/web/worker): requests through it come from Cloudflare, so
     // it passes the visitor's address in X-Visitor-IP, believed only with this
-    // secret (see lib/visitor). At least 32 characters; empty: no such proxy.
+    // secret (see lib/visitor). At least 32 characters, the spaces around it
+    // not counted (a header never carries them); empty: no such proxy.
     // Required in production.
     PROXY_SECRET: z
       .string()
       .default("")
+      .transform((s) => s.trim())
       .refine((s) => s === "" || s.length >= 32, "PROXY_SECRET: 32 characters at least"),
     // "true": the API answers only requests that come through the site's
     // proxy (with PROXY_SECRET), so that nothing in front of the site
@@ -190,7 +192,7 @@ const schema = z
     ADMIN_MFA: z.preprocess(emptyAsUnset, z.enum(["off", "required"]).default("off")),
     // Cloudflare Turnstile's secret key: set, the public « Témoigner » form
     // is accepted only with a captcha token (lib/captcha.ts). Empty: no captcha.
-    TURNSTILE_SECRET_KEY: z.string().optional().default(""),
+    TURNSTILE_SECRET_KEY: z.preprocess(emptyAsUnset, z.string().default("")),
     // The algorithms a session token may be signed with, comma-separated.
     // HS256 (the project's legacy secret) is checked by asking Auth, the two
     // others here, against the project's public keys.

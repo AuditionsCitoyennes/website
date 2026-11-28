@@ -129,6 +129,12 @@ test("production's emails leave: log and outbox are refused, redirect needs its 
   refused({ ...PRODUCTION, EMAIL_MODE: "redirect" }, /EMAIL_MODE=redirect needs EMAIL_REDIRECT_TO/);
   refused({ ...PRODUCTION, TEST_TOOLS: "true" }, /TEST_TOOLS=true is refused in production/);
   refused({ ...PRODUCTION, PROXY_SECRET: "short" }, /32 characters at least/);
+  // The spaces around a secret are not part of it.
+  refused(
+    { ...PRODUCTION, PROXY_SECRET: " ".repeat(32) },
+    /PROXY_SECRET is required in production/,
+  );
+  refused({ ...PRODUCTION, PROXY_SECRET: ` ${"p".repeat(31)} ` }, /32 characters at least/);
 });
 
 test("the options made for testing never meet the live site's database or address, whatever APP_ENV says", () => {
@@ -136,6 +142,9 @@ test("the options made for testing never meet the live site's database or addres
     { SUPABASE_URL: LIVE_DATABASE },
     { WEB_ORIGIN: "https://auditionscitoyennes.com" },
     { PUBLIC_APP_URL: "https://www.auditionscitoyennes.com" },
+    // The same hosts, written as fully qualified names.
+    { SUPABASE_URL: `${LIVE_DATABASE}.` },
+    { PUBLIC_APP_URL: "https://auditionscitoyennes.com." },
   ];
   for (const where of live) {
     for (const APP_ENV of ["staging", "local"]) {
@@ -214,15 +223,17 @@ test("the options that ship off: second factor, captcha, token algorithms and is
   assert.deepEqual(defaults.JWT_ALGS, ["ES256", "RS256", "HS256"]);
   assert.equal(defaults.jwtIssuer, "http://supabase.test/auth/v1");
 
-  // A deploy passes every name, set or not: an empty one is the default.
-  const empty = boot({
-    APP_ENV: "local",
-    ADMIN_MFA: "",
-    JWT_ALGS: "",
-    JWT_ISSUER: "",
-    TURNSTILE_SECRET_KEY: "",
-  });
-  assert.deepEqual(empty.settled, defaults);
+  // A deploy passes every name, set or not: an empty or blank one is the default.
+  for (const unset of ["", " "]) {
+    const empty = boot({
+      APP_ENV: "local",
+      ADMIN_MFA: unset,
+      JWT_ALGS: unset,
+      JWT_ISSUER: unset,
+      TURNSTILE_SECRET_KEY: unset,
+    });
+    assert.deepEqual(empty.settled, defaults);
+  }
 
   const set = boot({
     APP_ENV: "local",
