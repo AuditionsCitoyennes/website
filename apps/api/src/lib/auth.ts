@@ -269,10 +269,18 @@ async function signingKey(kid: string, req: FastifyRequest): Promise<KeyAnswer> 
   return { refused: "unknown" };
 }
 
-/** Whether supabase-js vouches for the token: its signature against `keys`, or Auth's word when there are none. */
-async function vouchedFor(token: string, keys?: Jwk[]): Promise<boolean> {
+/** An error of Auth's that says nothing of the token: no answer, a failure of its own, or its rate limit. */
+const authFailed = (error: { status?: number }) =>
+  !error.status || error.status >= 500 || error.status === 429;
+
+/**
+ * Whether supabase-js vouches for the token: its signature against `keys`,
+ * or Auth's word when there are none ("unavailable" when Auth did not say).
+ */
+async function vouchedFor(token: string, keys?: Jwk[]): Promise<boolean | "unavailable"> {
   try {
     const { data, error } = await adminClient.auth.getClaims(token, keys ? { jwks: { keys } } : {});
+    if (error && !keys && authFailed(error)) return "unavailable";
     return !error && !!data;
   } catch {
     // A key of another kind than the header says, a part that is not what it claims.
@@ -300,10 +308,10 @@ function rememberSession(key: string, ended: boolean): void {
 const sessionKey = (user: AuthUser, claims: Claims) =>
   user.sessionId ?? `${user.id}:${String(claims.iat)}`;
 
-/** Whether the session still stands for Auth: "unavailable" when Auth did not say. */
-async function sessionStands(key: string, token: string): Promise<boolean | "unavailable"> {
-  const known = sessions.get(key);
-  if (known && known.until > Date.now()) return !known.ended;
+/** The questions under way, by session: requests arriving together share one. */
+const sessionChecks = new Map<string, Promise<boolean | "unavailable">>();
+
+async function askAuth(key: string, token: string): Promise<boolean | "unavailable"> {
   try {
     const { data, error } = await adminClient.auth.getUser(token);
     if (data.user && !error) {
@@ -312,13 +320,24 @@ async function sessionStands(key: string, token: string): Promise<boolean | "una
       rememberSession(key, banned);
       return !banned;
     }
-    const status = error?.status ?? 0;
-    if (status < 400 || status >= 500) return "unavailable";
+    if (!error || authFailed(error)) return "unavailable";
     rememberSession(key, true);
     return false;
   } catch {
     return "unavailable";
   }
+}
+
+/** Whether the session still stands for Auth: "unavailable" when Auth did not say. */
+function sessionStands(key: string, token: string): Promise<boolean | "unavailable"> {
+  const known = sessions.get(key);
+  if (known && known.until > Date.now()) return Promise.resolve(!known.ended);
+  let asking = sessionChecks.get(key);
+  if (!asking) {
+    asking = askAuth(key, token).finally(() => sessionChecks.delete(key));
+    sessionChecks.set(key, asking);
+  }
+  return asking;
 }
 
 /** The session key of each authenticated request. */
@@ -363,15 +382,18 @@ export default fp(async (app) => {
     if (decoded.alg === "HS256") {
       const check = takeCostlyCheck(req);
       if ("waitMs" in check) return tooManyAttempts(reply, check.waitMs);
-      if (!(await vouchedFor(token))) return invalidSession(reply);
-      check.passed();
+      const vouched = await vouchedFor(token);
+      // Auth's own failure is not the visitor's.
+      if (vouched !== false) check.passed();
+      if (vouched === "unavailable") return authUnavailable(reply);
+      if (!vouched) return invalidSession(reply);
     } else {
       const answer = await signingKey(decoded.kid!, req);
       if ("waitMs" in answer) return tooManyAttempts(reply, answer.waitMs);
       if ("refused" in answer) {
         return answer.refused === "unavailable" ? authUnavailable(reply) : invalidSession(reply);
       }
-      if (!(await vouchedFor(token, [answer.key]))) return invalidSession(reply);
+      if ((await vouchedFor(token, [answer.key])) !== true) return invalidSession(reply);
     }
 
     const user = userOf(decoded.claims);

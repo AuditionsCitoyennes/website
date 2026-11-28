@@ -46,7 +46,14 @@ function keyPair(kid: string) {
 const current = keyPair("key-current");
 const other = keyPair("key-other");
 /** The key set Auth publishes, the calls to it, and whether Auth answers at all. */
-const auth = { keys: [current.jwk] as object[], jwksCalls: 0, userCalls: 0, down: false };
+const auth = {
+  keys: [current.jwk] as object[],
+  jwksCalls: 0,
+  userCalls: 0,
+  down: false,
+  /** What Auth answers while down: a failure of its own, or its rate limit (429). */
+  downStatus: 503,
+};
 
 const fakesFetch = globalThis.fetch;
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -54,7 +61,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   if (url.origin === SUPABASE_URL && url.pathname.startsWith("/auth/v1/")) {
     if (url.pathname === "/auth/v1/user") auth.userCalls++;
     else auth.jwksCalls++;
-    if (auth.down) return new Response("down", { status: 503 });
+    if (auth.down) return new Response("down", { status: auth.downStatus });
     if (url.pathname === "/auth/v1/.well-known/jwks.json") {
       return Response.json({ keys: auth.keys });
     }
@@ -110,7 +117,13 @@ beforeEach(() => {
   db.users = everyone();
   db.tables.user_roles = roles();
   db.requests = [];
-  Object.assign(auth, { keys: [current.jwk], jwksCalls: 0, userCalls: 0, down: false });
+  Object.assign(auth, {
+    keys: [current.jwk],
+    jwksCalls: 0,
+    userCalls: 0,
+    down: false,
+    downStatus: 503,
+  });
 });
 
 let visitor = 0;
@@ -285,6 +298,18 @@ test("a token signed with the shared secret is vouched for by Auth, one call eac
   assert.equal((await ask(fakeToken(PENDING), "/api/me", "10.7.1.1")).statusCode, 200);
 });
 
+test("Auth not answering about a token signed with the shared secret: 503, and nothing counted", async () => {
+  const from = "10.7.6.1";
+  auth.down = true;
+  for (let i = 0; i < 25; i++) {
+    const res = await ask(fakeToken(PENDING), "/api/me", from);
+    assert.equal(res.statusCode, 503);
+    assert.equal(res.json().code, "auth_unavailable");
+  }
+  auth.down = false;
+  assert.equal((await ask(fakeToken(PENDING), "/api/me", from)).statusCode, 200);
+});
+
 test("20 failed checks that asked Auth, then 429 for such tokens only; a token checked here still passes", async () => {
   const from = "10.7.2.1";
   const unknown = () => fakeToken(randomUUID());
@@ -379,16 +404,26 @@ test("a role holder banned in Auth is refused within the minute, whatever signed
   }
 });
 
-test("Auth not answering about a role holder's session: 503, nothing remembered", async () => {
-  const token = signed(SUPER);
+test("requests of one session arriving together ask Auth once", async () => {
+  const token = signed(ADMIN);
   await ask(signed(PENDING));
-  auth.down = true;
-  const res = await ask(token);
-  assert.equal(res.statusCode, 503);
-  assert.equal(res.json().code, "auth_unavailable");
-  assert.equal(res.headers["retry-after"], "5");
-  auth.down = false;
-  assert.equal((await ask(token)).statusCode, 200);
+  const answers = await Promise.all(Array.from({ length: 12 }, () => ask(token)));
+  assert.deepEqual([...new Set(answers.map((r) => r.statusCode))], [200]);
+  assert.equal(auth.userCalls, 1);
+});
+
+test("Auth not answering about a role holder's session, or limiting the API: 503, nothing remembered", async () => {
+  await ask(signed(PENDING));
+  for (const downStatus of [503, 429]) {
+    const token = signed(SUPER);
+    Object.assign(auth, { down: true, downStatus });
+    const res = await ask(token);
+    assert.equal(res.statusCode, 503, String(downStatus));
+    assert.equal(res.json().code, "auth_unavailable");
+    assert.equal(res.headers["retry-after"], "5");
+    auth.down = false;
+    assert.equal((await ask(token)).statusCode, 200);
+  }
 });
 
 test("a role removed past the API is honoured for 10 seconds at most", async () => {
