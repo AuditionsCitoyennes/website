@@ -186,8 +186,9 @@ type Jwk = JWK & { kid: string };
 
 /** How long a fetched key set is used before it is read again. */
 const JWKS_TTL_MS = 10 * 60_000;
-/** The least time between two reads of the key set. */
+/** The least time between two reads of the key set; shorter while none is held (Auth out of reach at boot). */
 const JWKS_RETRY_MS = 10_000;
+const JWKS_FIRST_RETRY_MS = 2000;
 /** How long a key id the key set does not hold is refused without asking again. */
 const UNKNOWN_KID_MS = 60_000;
 const UNKNOWN_KIDS_MAX = 1000;
@@ -247,7 +248,7 @@ async function signingKey(kid: string, req: FastifyRequest): Promise<KeyAnswer> 
   if (jwksInFlight) {
     // A read under way answers everyone waiting on it.
     await jwksInFlight;
-  } else if (now - jwksAskedAt >= JWKS_RETRY_MS) {
+  } else if (now - jwksAskedAt >= (jwks ? JWKS_RETRY_MS : JWKS_FIRST_RETRY_MS)) {
     // A known key past its time is not the visitor's doing: only an unknown id counts.
     const check = held ? null : takeCostlyCheck(req);
     if (check && "waitMs" in check) return check;
