@@ -14,9 +14,10 @@ import { prewarmPlaceReads } from "./modules/places/readRoutes";
  *
  * Not the whole-table reads (/api/auditions, /api/map, /api/testimonies):
  * the site no longer asks for them (only the testing tools' corpus pipeline
- * does), and each grows with every audition or testimony — a boot that pulls
- * them whole can outgrow the container before it serves anything. Without
- * the service role there are no place reads to fill.
+ * does, and production answers them 404: server.ts), and each grows with
+ * every audition or testimony — a boot that pulls them whole can outgrow the
+ * container before it serves anything. Without the service role there are no
+ * place reads to fill.
  */
 export async function prewarmPublicCaches(log: FastifyBaseLogger): Promise<void> {
   if (!hasServiceRole) return;
