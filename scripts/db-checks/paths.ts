@@ -14,7 +14,7 @@
 //   while renaming a referenced id in place is refused.
 
 import { randomUUID } from "node:crypto";
-import { insertUnits, lieuId, pathOf, textArray, UNITS } from "./places";
+import { BERLIN, BERLIN_REGION, insertUnits, lieuId, pathOf, textArray, UNITS } from "./places";
 import { lit, sqlJson } from "./psql";
 
 interface Problem {
@@ -120,6 +120,12 @@ function insertAudition(columns: Columns, id?: string): string {
 }
 
 const LYON = placedAt("fr:com:69123");
+/** Unit ids no database holds, shaped as Overture's are (geo_units_id_shape). */
+const NEW_UNIT = "dbc00000-0000-4000-8000-0000000000c1";
+const NO_UNIT = "dbc00000-0000-4000-8000-0000000000c0";
+const LOOP_A = "dbc00000-0000-4000-8000-0000000000d1";
+const LOOP_B = "dbc00000-0000-4000-8000-0000000000d2";
+const BERLIN_MOVED = "dbc00000-0000-4000-8000-0000000000b2";
 const ok = "accepted";
 const check = (name: string) => `23514 ${name}`;
 
@@ -255,33 +261,53 @@ const ATTEMPTS: [label: string, sql: string, expected: string][] = [
   ],
   [
     "a région without a parent",
-    "insert into public.geo_units (id, level, country, name, source, geo_release) values ('db-check-x', 'region', 'FR', 'X', 'insee', 'db-check')",
+    `insert into public.geo_units (id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'region', 'FR', 'X', 'insee', 'db-check')`,
     check("geo_units_root"),
   ],
   [
     "a country with a parent",
-    "insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('db-check-x', 'FR', 'country', 'FR', 'X', 'insee', 'db-check')",
+    `insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'FR', 'country', 'FR', 'X', 'insee', 'db-check')`,
     check("geo_units_root"),
   ],
   [
     "an unknown level",
-    "insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('db-check-x', 'FR', 'city', 'FR', 'X', 'insee', 'db-check')",
+    `insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'FR', 'city', 'FR', 'X', 'insee', 'db-check')`,
     check("geo_units_level_check"),
   ],
   [
     "a lower-case country",
-    "insert into public.geo_units (id, level, country, name, source, geo_release) values ('db-check-x', 'country', 'fr', 'X', 'insee', 'db-check')",
+    `insert into public.geo_units (id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'country', 'fr', 'X', 'insee', 'db-check')`,
     check("geo_units_country_check"),
   ],
   [
     "an unknown source",
-    "insert into public.geo_units (id, level, country, name, source, geo_release) values ('db-check-x', 'country', 'XX', 'X', 'osm', 'db-check')",
+    `insert into public.geo_units (id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'country', 'XX', 'X', 'osm', 'db-check')`,
     check("geo_units_source_check"),
   ],
   [
     "a missing parent",
-    "insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('db-check-x', 'db-check-none', 'region', 'FR', 'X', 'insee', 'db-check')",
+    `insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('${NEW_UNIT}', '${NO_UNIT}', 'region', 'FR', 'X', 'insee', 'db-check')`,
     "23503 geo_units_parent_id_fkey",
+  ],
+  [
+    "a unit whose id has no known shape",
+    "insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('fr:com:<69123>', 'FR', 'region', 'FR', 'X', 'insee', 'db-check')",
+    check("geo_units_id_shape"),
+  ],
+  [
+    "a unit named over two lines",
+    `insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'FR', 'region', 'FR', 'X' || pg_catalog.chr(10) || 'Y', 'insee', 'db-check')`,
+    check("geo_units_name_bounded"),
+  ],
+  [
+    "a unit named in 121 characters",
+    `insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'FR', 'region', 'FR', pg_catalog.repeat('x', 121), 'insee', 'db-check')`,
+    check("geo_units_name_bounded"),
+  ],
+  [
+    "a unit whose point is off the globe",
+    `insert into public.geo_units (id, parent_id, level, country, name, lat, lng, source, geo_release) values ('${NEW_UNIT}', 'FR', 'region', 'FR', 'X', -999, 999, 'insee', 'db-check')`,
+    check("geo_units_point_range"),
   ],
   [
     "a unit an audition names, renamed in place",
@@ -313,7 +339,7 @@ function fixtures(): Fixture[] {
     const id = randomUUID();
     return { label, id, sql: insertAudition({ ...columns, ...extra }, id), broken };
   };
-  const berlin = "db-check-de-locality";
+  const berlin = BERLIN;
   return [
     row("Lyon 7e", placedAt("fr:com:69387", "Lyon 7e"), false),
     row("Lyon", LYON, false),
@@ -366,7 +392,7 @@ function fixtures(): Fixture[] {
     row(
       "a unit in a cycle",
       {
-        ...placedAt("db-check-loop-a", "Boucle", ["DE", "db-check-loop-b", "db-check-loop-a"]),
+        ...placedAt(LOOP_A, "Boucle", ["DE", LOOP_B, LOOP_A]),
         locality_id: "null",
         place_precision: "'region'",
       },
@@ -377,14 +403,14 @@ function fixtures(): Fixture[] {
 
 const CYCLE = `
 insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values
-  ('db-check-loop-a', 'db-check-loop-b', 'region', 'DE', 'Boucle A', 'overture', 'db-check'),
-  ('db-check-loop-b', 'db-check-loop-a', 'region', 'DE', 'Boucle B', 'overture', 'db-check');`;
+  ('${LOOP_A}', '${LOOP_B}', 'region', 'DE', 'Boucle A', 'overture', 'db-check'),
+  ('${LOOP_B}', '${LOOP_A}', 'region', 'DE', 'Boucle B', 'overture', 'db-check');`;
 
 /** The remaps rehearsed: a commune with an arrondissement under it, and a
  *  locality abroad that names an online bucket (its citycode). */
 const REMAPS: [from: string, to: string][] = [
   ["fr:com:69123", "fr:com:69900"],
-  ["db-check-de-locality", "db-check-de-locality-2"],
+  [BERLIN, BERLIN_MOVED],
 ];
 
 interface Placed {
@@ -500,8 +526,8 @@ rollback;`);
     "fr:com:69123": "gone",
     "fr:com:69900": "fr:dep:69",
     "fr:com:69387": "fr:com:69900",
-    "db-check-de-locality": "gone",
-    "db-check-de-locality-2": "db-check-de-region",
+    [BERLIN]: "gone",
+    [BERLIN_MOVED]: BERLIN_REGION,
   };
   for (const [id, parent] of Object.entries(parents)) {
     if (units[id] !== parent)
