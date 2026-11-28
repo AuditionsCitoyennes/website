@@ -357,6 +357,28 @@ test("a role holder's session is confirmed with Auth once a minute, and refused 
   assert.equal((await ask(signed(ADMIN))).statusCode, 200);
 });
 
+test("a role holder banned in Auth is refused within the minute, whatever signed the token", async () => {
+  for (const token of [signed(SUPER), fakeToken(SUPER)]) {
+    assert.equal((await ask(token)).statusCode, 200);
+    db.users = {
+      ...everyone(),
+      [SUPER]: { banned_until: new Date(Date.now() + 86_400_000).toISOString() },
+    };
+    pass(61);
+    const res = await ask(token);
+    assert.equal(res.statusCode, 401);
+    assert.equal(res.json().code, "invalid_session");
+    // A ban that ended is no ban.
+    db.users = {
+      ...everyone(),
+      [SUPER]: { banned_until: new Date(Date.now() - 1000).toISOString() },
+    };
+    pass(61);
+    assert.equal((await ask(token)).statusCode, 200);
+    pass(61);
+  }
+});
+
 test("Auth not answering about a role holder's session: 503, nothing remembered", async () => {
   const token = signed(SUPER);
   await ask(signed(PENDING));

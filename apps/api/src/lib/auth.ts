@@ -282,9 +282,9 @@ async function vouchedFor(token: string, keys?: Jwk[]): Promise<boolean> {
 
 // ---- Sessions ---------------------------------------------------------------
 
-// A token checked against the published keys says nothing of a session ended
-// since (sign-out, password change). For an account that holds a role, Auth
-// is asked whether the session still stands, once a minute per session.
+// A token says nothing of a session ended since it was issued (sign-out,
+// password change, a ban). For an account that holds a role, Auth is asked
+// whether the session still stands, once a minute per session.
 
 const SESSION_TTL_MS = 60_000;
 const SESSIONS_MAX = 2000;
@@ -307,8 +307,10 @@ async function sessionStands(key: string, token: string): Promise<boolean | "una
   try {
     const { data, error } = await adminClient.auth.getUser(token);
     if (data.user && !error) {
-      rememberSession(key, false);
-      return true;
+      // A banned account keeps its tokens until they expire: its sessions count as ended.
+      const banned = Date.parse(data.user.banned_until ?? "") > Date.now();
+      rememberSession(key, banned);
+      return !banned;
     }
     const status = error?.status ?? 0;
     if (status < 400 || status >= 500) return "unavailable";
@@ -358,13 +360,11 @@ export default fp(async (app) => {
     // The signature. Published keys are kept (JWKS_TTL_MS): no round trip to
     // Auth per request. A token signed with the legacy shared secret is
     // vouched for by Auth itself, one call each.
-    let askedAuth = false;
     if (decoded.alg === "HS256") {
       const check = takeCostlyCheck(req);
       if ("waitMs" in check) return tooManyAttempts(reply, check.waitMs);
       if (!(await vouchedFor(token))) return invalidSession(reply);
       check.passed();
-      askedAuth = true;
     } else {
       const answer = await signingKey(decoded.kid!, req);
       if ("waitMs" in answer) return tooManyAttempts(reply, answer.waitMs);
@@ -383,7 +383,6 @@ export default fp(async (app) => {
     sessionKeys.set(req, key);
     const { isAdmin, isSuperAdmin } = await getRoles(req);
     if (isAdmin || isSuperAdmin) {
-      if (askedAuth) rememberSession(key, false);
       const stands = await sessionStands(key, token);
       if (stands === "unavailable") return authUnavailable(reply);
       if (!stands) return invalidSession(reply);
