@@ -42,12 +42,14 @@ const LOG_BUFFER_MAX = 1024 * 1024;
 const LEGACY_READS = new Set(["/api/auditions", "/api/testimonies", "/api/map"]);
 
 /**
- * Requests one visitor may send per minute to the reads that ask the
- * database every time (an emailed link's testimony, an audition by its id).
+ * Requests one visitor may send per minute to the routes that ask the
+ * database or Auth every time: an emailed link's testimony, an audition by
+ * its id, the deletion of one's account.
  */
 const VISITOR_LIMITS: readonly { methods: readonly string[]; route: string; max: number }[] = [
   { methods: ["GET", "HEAD", "POST"], route: "/api/verify/:token", max: 30 },
   { methods: ["GET", "HEAD"], route: "/api/auditions/:id", max: 120 },
+  { methods: ["DELETE"], route: "/api/me", max: 10 },
 ];
 
 /** A matched route's pattern, without its trailing slash: "/api/map/" is "/api/map". */

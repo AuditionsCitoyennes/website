@@ -466,9 +466,47 @@ test("deleting one's account asks Auth about the session there and then, role or
   assert.ok(!db.requests.some((r) => r.url.pathname.startsWith("/auth/v1/admin/")));
 });
 
+test("deleting one's account: an ended session is asked about once a minute, an old sign-in never", async () => {
+  const remove = (token: string) =>
+    app.inject({
+      method: "DELETE",
+      url: "/api/me",
+      headers: { authorization: `Bearer ${token}` },
+      remoteAddress: `10.7.6.${++visitor}`,
+    });
+  const token = signed(PENDING);
+  db.users = { ...everyone(), [PENDING]: undefined as never };
+  for (let i = 0; i < 6; i++) {
+    const res = await remove(token);
+    assert.equal(res.statusCode, 401);
+    assert.equal(res.json().code, "invalid_session");
+  }
+  assert.equal(auth.userCalls, 1);
+  pass(61);
+  assert.equal((await remove(token)).statusCode, 401);
+  assert.equal(auth.userCalls, 2);
+
+  // Signed in an hour ago: refused from the token, whatever became of the session.
+  const old = signed(PENDING, { amr: [{ method: "password", timestamp: now() - 3600 }] });
+  for (let i = 0; i < 6; i++) {
+    assert.equal((await remove(old)).json().code, "recent_sign_in_required");
+  }
+  assert.equal(auth.userCalls, 2);
+
+  // What was remembered of a standing session is not relied on.
+  db.users = everyone();
+  const admin = signed(ADMIN, { aal: "aal2" });
+  assert.equal((await ask(admin)).statusCode, 200);
+  db.users = { ...everyone(), [ADMIN]: undefined as never };
+  assert.equal((await ask(admin)).statusCode, 200);
+  assert.equal(auth.userCalls, 3);
+  assert.equal((await remove(admin)).json().code, "invalid_session");
+  assert.equal(auth.userCalls, 4);
+});
+
 // ---- ADMIN_MFA=required ---------------------------------------------------------------
 
-test("ADMIN_MFA=required: the admin routes need a session that passed a second factor", async () => {
+test("ADMIN_MFA=required: a role holder needs a session that passed a second factor, on every route but GET /api/me", async () => {
   for (const [who, url] of [
     [ADMIN, "/api/auditions/admin/list"],
     [SUPER, "/api/admin/registrations"],

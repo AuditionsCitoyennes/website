@@ -8,14 +8,30 @@ import { logAudit } from "../../lib/audit";
 const RECENT_SIGN_IN_MS = 15 * 60_000;
 
 /**
- * Whether the session's newest sign-in (its `amr` entries: password, oauth,
- * otp, totp…) is at most RECENT_SIGN_IN_MS old. A token renewed since is no
- * sign-in: renewals are not counted.
+ * The `amr` methods that are a sign-in: the person gave their password, came
+ * back from Google or their identity provider, or followed a link or typed a
+ * code sent to their mailbox.
+ */
+const SIGN_IN_METHODS = new Set([
+  "password",
+  "oauth",
+  "sso/saml",
+  "otp",
+  "magiclink",
+  "recovery",
+  "invite",
+  "email/signup",
+]);
+
+/**
+ * Whether the session's newest sign-in is at most RECENT_SIGN_IN_MS old. Only
+ * the methods of SIGN_IN_METHODS count: a renewed token is no sign-in, and
+ * neither is a second factor, which a session can enrol and pass by itself.
  */
 export function signedInRecently(user: AuthUser, now = Date.now()): boolean {
   const newest = Math.max(
     0,
-    ...user.amr.filter((m) => m.method !== "token_refresh").map((m) => m.timestamp),
+    ...user.amr.filter((m) => SIGN_IN_METHODS.has(m.method)).map((m) => m.timestamp),
   );
   return newest * 1000 > now - RECENT_SIGN_IN_MS;
 }
@@ -44,16 +60,16 @@ export default async function meRoutes(app: FastifyInstance) {
       });
     }
 
-    // A session token alone is not enough: its session still stands for
-    // Auth, asked now, and the person signed in (password, Google, second
-    // factor…) within the last minutes.
-    if (!(await requireStandingSession(req, reply))) return reply;
+    // A session token alone is not enough: the person signed in (password,
+    // Google, a link from their mailbox) within the last minutes, read from
+    // the token, and the session still stands for Auth, asked now.
     if (!signedInRecently(req.user)) {
       return reply.code(401).send({
         error: "Reconnectez-vous pour confirmer la suppression de votre compte.",
         code: "recent_sign_in_required",
       });
     }
+    if (!(await requireStandingSession(req, reply))) return reply;
 
     // The site keeps one super admin at least: its only one cannot leave.
     const { isSuperAdmin } = await getRoles(req);

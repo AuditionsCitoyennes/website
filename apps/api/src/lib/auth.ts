@@ -344,17 +344,19 @@ function sessionStands(key: string, token: string): Promise<boolean | "unavailab
 const sessionKeys = new WeakMap<FastifyRequest, string>();
 
 /**
- * Asks Auth now, whatever was remembered, whether the caller's session still
- * stands: for the few acts a token alone must not carry (deleting the
- * account). Answers the request when it does not (false): 401 once the
- * session ended, 503 when Auth did not say.
+ * Asks Auth now whether the caller's session still stands, for the few acts
+ * a token alone must not carry (deleting the account): what was remembered
+ * of a standing session is not relied on; a session Auth said ended within
+ * the minute is refused without asking again. Answers the request when it
+ * does not stand (false): 401 once the session ended, 503 when Auth did not
+ * say.
  */
 export async function requireStandingSession(
   req: FastifyRequest,
   reply: FastifyReply,
 ): Promise<boolean> {
   const key = sessionKeys.get(req) ?? "";
-  sessions.delete(key);
+  if (!sessions.get(key)?.ended) sessions.delete(key);
   const stands = await sessionStands(key, req.token);
   if (stands === true) return true;
   if (stands === "unavailable") authUnavailable(reply);

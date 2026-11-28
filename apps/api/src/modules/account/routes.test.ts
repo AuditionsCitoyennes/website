@@ -79,22 +79,40 @@ beforeEach(async () => {
 
 const now = () => Math.floor(Date.now() / 1000);
 const minutesAgo = (minutes: number) => now() - minutes * 60;
-const remove = (token: string) =>
-  app.inject({ method: "DELETE", url: "/api/me", headers: { authorization: `Bearer ${token}` } });
+let visitor = 0;
+/** DELETE /api/me with this token, from an address of its own unless one is given. */
+const remove = (token: string, remoteAddress = `10.8.0.${++visitor}`) =>
+  app.inject({
+    method: "DELETE",
+    url: "/api/me",
+    remoteAddress,
+    headers: { authorization: `Bearer ${token}` },
+  });
 
-test("the newest sign-in counts, renewals of the token do not", async () => {
+test("the newest sign-in counts; a renewed token or a second factor is none", async () => {
   const { signedInRecently } = await import("./routes");
   const user = (amr: { method: string; timestamp: number }[]) =>
     ({ id: PENDING, user_metadata: {}, sessionId: null, aal: "aal1", amr }) as never;
   assert.equal(signedInRecently(user([{ method: "password", timestamp: minutesAgo(14) }])), true);
   assert.equal(signedInRecently(user([{ method: "password", timestamp: minutesAgo(16) }])), false);
-  assert.equal(signedInRecently(user([{ method: "oauth", timestamp: minutesAgo(1) }])), true);
-  // A second factor passed just now, on a session opened an hour ago.
+  for (const method of ["oauth", "sso/saml", "otp", "magiclink", "recovery", "invite"]) {
+    assert.equal(signedInRecently(user([{ method, timestamp: minutesAgo(1) }])), true, method);
+  }
+  // A second factor passed just now, on a session opened an hour ago: the
+  // session may have enrolled that factor itself.
+  for (const method of ["totp", "mfa/phone", "mfa/webauthn", "email_change", "anonymous", "x"]) {
+    const amr = [
+      { method, timestamp: minutesAgo(0) },
+      { method: "password", timestamp: minutesAgo(60) },
+    ];
+    assert.equal(signedInRecently(user(amr)), false, method);
+  }
+  // With a sign-in of the last minutes beside it, the sign-in counts.
   assert.equal(
     signedInRecently(
       user([
-        { method: "totp", timestamp: minutesAgo(2) },
-        { method: "password", timestamp: minutesAgo(60) },
+        { method: "totp", timestamp: minutesAgo(1) },
+        { method: "password", timestamp: minutesAgo(2) },
       ]),
     ),
     true,
@@ -116,6 +134,10 @@ test("a session signed in more than 15 minutes ago: 401 recent_sign_in_required,
   for (const amr of [
     [{ method: "password", timestamp: minutesAgo(16) }],
     [{ method: "password", timestamp: minutesAgo(600) }],
+    [
+      { method: "totp", timestamp: minutesAgo(0) },
+      { method: "password", timestamp: minutesAgo(20) },
+    ],
     [],
     undefined,
   ]) {
@@ -126,6 +148,24 @@ test("a session signed in more than 15 minutes ago: 401 recent_sign_in_required,
   }
   assert.deepEqual(deleted, []);
   assert.deepEqual(audit, []);
+});
+
+test("10 deletions a minute per visitor, then 429 with Retry-After, whoever asks", async () => {
+  const old = fakeToken(PENDING, { amr: [{ method: "password", timestamp: minutesAgo(60) }] });
+  for (let i = 0; i < 10; i++) {
+    assert.equal((await remove(old, "10.8.1.1")).statusCode, 401, `request ${i + 1}`);
+  }
+  const refused = await remove(fakeToken(PENDING), "10.8.1.1");
+  assert.equal(refused.statusCode, 429);
+  assert.equal(refused.json().code, "too_many_requests");
+  assert.ok(Number(refused.headers["retry-after"]) >= 1);
+  assert.equal(
+    (await app.inject({ method: "DELETE", url: "/api/me", remoteAddress: "10.8.1.1" })).statusCode,
+    429,
+  );
+  assert.deepEqual(deleted, []);
+  // Another visitor is not counted with the first.
+  assert.equal((await remove(old, "10.8.1.2")).statusCode, 401);
 });
 
 test("right after a sign-in the account is deleted, and the entry written without an actor", async () => {
