@@ -107,3 +107,21 @@ else changes), or delete the flag:
 Before turning them on for the public, re-read the « Règles de publication »:
 testimonies published without the analyses' clause may need it back, with a
 notice of the change.
+
+# API options
+
+The API has no build flags: its options are environment variables, read once
+at start (`apps/api/src/config.ts`, documented in `apps/api/.env.example`).
+Four of them ship off and are turned on by whoever runs the API, when what
+they need is in place. An empty value counts as unset, so a deploy may pass
+every name.
+
+| Variable | Off (default) | On | Before turning it on |
+| --- | --- | --- | --- |
+| `ADMIN_MFA=required` | An admin session needs its password or Google sign-in only | The admin routes answer 403 with `code: "mfa_required"` unless the session passed a second factor (`aal2`) | TOTP enabled in the Supabase project, and every admin enrolled: an admin without a factor is locked out of the admin screens |
+| `TURNSTILE_SECRET_KEY` | The public form has no captcha | `POST /api/online-testimonies` needs an `X-Captcha-Token` header, checked with Cloudflare Turnstile (403 without a valid one, 503 when Cloudflare cannot be asked) | The site's build carries the widget's site key, so that the page sends a token: the secret first would refuse every submission |
+| `JWT_ALGS` | `ES256,RS256,HS256` | The listed algorithms only: a token signed with another is a 401, without any call | Read in the Supabase dashboard which algorithm the project signs user tokens with. `HS256` tokens cost one call to Auth each; drop it once the project uses asymmetric keys only |
+| `JWT_ISSUER` | `<SUPABASE_URL>/auth/v1` | A session token must carry this `iss` | Only when the API reaches Auth under another address than the one Auth writes in its tokens |
+
+Staging passes them from repository variables and secrets of the same names
+prefixed with `STAGING_`.
