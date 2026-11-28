@@ -68,7 +68,8 @@ function refused(env: Record<string, string>, why: RegExp) {
 }
 
 test("production with only its database: refused, each missing variable named", () => {
-  for (const env of [{}, { APP_ENV: "production" }]) {
+  const bare: Record<string, string>[] = [{}, { APP_ENV: "production" }];
+  for (const env of bare) {
     const r = boot(env);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /WEB_ORIGIN is required in production/);
@@ -131,7 +132,7 @@ test("production's emails leave: log and outbox are refused, redirect needs its 
 });
 
 test("the options made for testing never meet the live site's database or address, whatever APP_ENV says", () => {
-  const live = [
+  const live: Record<string, string>[] = [
     { SUPABASE_URL: LIVE_DATABASE },
     { WEB_ORIGIN: "https://auditionscitoyennes.com" },
     { PUBLIC_APP_URL: "https://www.auditionscitoyennes.com" },
