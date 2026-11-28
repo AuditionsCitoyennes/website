@@ -890,14 +890,18 @@ function toSql(
     );
   }
 
+  // A testimony that has a link was emailed it when it was saved: without
+  // that time, the pending ones sent from the site would count as never
+  // emailed, and be removed as such. (The column came after phase 1.)
   for (const rows of batches(data.testimonies, 200)) {
     out.push(
-      "insert into public.testimonies (id, audition_id, person_name, person_info, content, topics, email, verification_status, verification_token, created_at) values",
+      `insert into public.testimonies (id, audition_id, person_name, person_info, content, topics, email, verification_status, verification_token, created_at${withPlaces ? ", verification_emailed_at" : ""}) values`,
       rows
-        .map(
-          (t) =>
-            `  (${str(t.id)}, ${str(t.auditionId)}, ${str(t.personName)}, ${str(t.personInfo)}, ${str(t.content)}, ${tags(t.topics)}, ${str(t.email)}, ${str(t.verification)}, ${str(t.token)}, now() - interval '${t.minutesAgo} minutes')`,
-        )
+        .map((t) => {
+          const saved = `now() - interval '${t.minutesAgo} minutes'`;
+          const emailed = withPlaces ? `, ${t.token ? saved : "null"}` : "";
+          return `  (${str(t.id)}, ${str(t.auditionId)}, ${str(t.personName)}, ${str(t.personInfo)}, ${str(t.content)}, ${tags(t.topics)}, ${str(t.email)}, ${str(t.verification)}, ${str(t.token)}, ${saved}${emailed})`;
+        })
         .join(",\n") + ";",
       "",
     );
