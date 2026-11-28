@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import type { FastifyInstance } from "fastify";
+import { fakeToken } from "../testing/fakes";
 
 // The reads that go past PostgREST's max_rows, through supabase-js, against a
 // fake PostgREST that filters (eq/gt/lt/is, `or`/`and` trees), sorts, embeds
@@ -427,13 +428,8 @@ test("public detail: a full embedded list is read again, whole, in the map panel
 
 // ---- The audit log's preview, through the route --------------------------
 
-const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
 // HS256: supabase-js checks it with GoTrue (/auth/v1/user, answered above).
-const token = `${b64({ alg: "HS256", typ: "JWT" })}.${b64({
-  sub: SUPER_ADMIN,
-  role: "authenticated",
-  exp: Math.floor(Date.now() / 1000) + 3600,
-})}.${b64({ unsigned: true })}`;
+const token = fakeToken(SUPER_ADMIN);
 const preview = (id: string) =>
   app.inject({
     method: "GET",
