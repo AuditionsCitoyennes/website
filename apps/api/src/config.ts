@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
-/** A host on this machine (`supabase start`, a test, a bench), not a hosted one. */
+/** A host on this machine (`supabase start`, a test), not a hosted one. */
 function isLocalHost(hostname: string): boolean {
   return (
     ["localhost", "127.0.0.1", "[::1]", "host.docker.internal"].includes(hostname) ||

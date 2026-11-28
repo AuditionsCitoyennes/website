@@ -168,7 +168,7 @@ test("no bearer, or one that cannot be a session token of this project: 401 with
     "an account id that is no UUID": hs(HS, { ...good, sub: "admin" }),
     "past its expiry": hs(HS, { ...good, exp: now() - 1 }),
     "no expiry": hs(HS, { ...good, exp: undefined }),
-    "another issuer": hs(HS, { ...good, iss: "https://attacker.invalid/auth/v1" }),
+    "another issuer": hs(HS, { ...good, iss: "https://elsewhere.invalid/auth/v1" }),
     "no issuer": hs(HS, { ...good, iss: undefined }),
     "another audience": hs(HS, { ...good, aud: "anon" }),
     "no audience": hs(HS, { ...good, aud: undefined }),
