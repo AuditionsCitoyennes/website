@@ -11,8 +11,8 @@ import { FakeDb, PROXY_SECRET, fakeEnv, fakeToken, installFakes } from "../testi
 // The write gate, over real sockets: a write is answered from its headers
 // alone unless it is open to everyone or carries the session of an account
 // that may write; the writes in flight are bounded per holder and in all,
-// each family of routes apart from the others; and a small body that does
-// not arrive in time is not waited for.
+// each family of routes apart from the others; a small body that does not
+// arrive in time is not waited for, and keeps no place from a newer write.
 
 const cacheDir = await mkdtemp(join(tmpdir(), "ac-write-gate-"));
 // With the proxy's secret, a request says which visitor it comes from; with
@@ -108,10 +108,29 @@ function write(
   });
 }
 
-/** A write whose body never finishes: it holds its place. Resolves once the server has it. */
-async function hold(path: string, opts: { visitor?: string; bearer?: string } = {}) {
-  void write("POST", path, { ...opts, announced: 1000, sent: '{"action":' }).catch(() => {});
+/**
+ * A write whose body never finishes: it holds its place. Resolves once the
+ * server has it, with the answer it gets if it is ended.
+ */
+async function hold(path: string, opts: { visitor?: string; bearer?: string; to?: number } = {}) {
+  const answer = write("POST", path, { ...opts, announced: 1000, sent: '{"action":' });
+  answer.catch(() => {});
   await sleep(30);
+  return { answer };
+}
+
+/** The n-th of as many visitor addresses as a test needs. */
+const visitorNo = (n: number) => `10.7.${Math.floor(n / 250)}.${1 + (n % 250)}`;
+
+/** Holds `count` writes on `path`, `share` per visitor from the n-th on, a few at a time. */
+async function holdMany(path: string, count: number, share: number, from = 0) {
+  for (let i = 0; i < count; i += 64) {
+    await Promise.all(
+      Array.from({ length: Math.min(64, count - i) }, (_, j) =>
+        hold(path, { visitor: visitorNo(from + Math.floor((i + j) / share)) }),
+      ),
+    );
+  }
 }
 
 /** A whole body, sent at once. */
@@ -132,9 +151,12 @@ test("a pool gives places up to its size and up to each holder's share, and take
   const a2 = pool.take("a");
   assert.ok(a1 && a2);
   assert.equal(pool.take("a"), null, "the holder's share");
+  assert.ok(!pool.hasShare("a") && !pool.hasShare("b", "a") && pool.hasShare("b", "c"));
+  assert.ok(!pool.full);
   const b1 = pool.take("b");
   assert.ok(b1);
   assert.equal(pool.take("c"), null, "the pool's size");
+  assert.ok(pool.full && pool.hasShare("c"), "full, though the newcomer holds nothing");
   a1();
   a1();
   assert.equal(pool.size, 2, "given back once, however often it is said");
@@ -265,19 +287,25 @@ test("places come back when a held write's connection ends", async () => {
   assert.equal(again.status, 404);
 });
 
-test("64 open writes held by 32 visitors fill the form and the link; Auth's hook and an admin's write are still served", async () => {
-  await Promise.all(
-    Array.from({ length: OPEN.max }, (_, i) =>
-      hold(LINK, { visitor: `10.6.4.${1 + Math.floor(i / OPEN.share)}` }),
-    ),
-  );
-  const refused = await write("POST", LINK, { visitor: "10.6.4.99" });
-  assert.equal(refused.status, 503);
-  assert.equal(
-    (await write("POST", "/api/online-testimonies", { visitor: "10.6.4.98" })).status,
-    503,
-  );
+test("every open place held by a body that does not come: the next visitor is served, and the write that waited longest gives its place up", async () => {
+  const first = await hold(LINK, { visitor: "10.6.4.1" });
+  await holdMany(LINK, OPEN.max - 1, OPEN.share);
+  assert.ok(await pending(first.answer, 50), "held until its place is wanted");
 
+  const link = await write("POST", LINK, { visitor: "10.6.4.99", ...whole({ action: "reject" }) });
+  assert.equal(link.status, 404, "read, and answered by its route");
+  const displaced = await first.answer;
+  assert.equal(displaced.status, 503);
+  assert.equal(displaced.headers["retry-after"], "1");
+  assert.equal(displaced.headers.connection, "close");
+  assert.equal(JSON.parse(displaced.body).code, "busy");
+
+  // And the next, and the form, which shares the link's places.
+  const form = await write("POST", "/api/online-testimonies", {
+    visitor: "10.6.4.98",
+    ...whole({}),
+  });
+  assert.equal(form.status, 400);
   // The hook has its own places: read, and answered by the route (unsigned).
   assert.equal((await write("POST", HOOK, { visitor: "10.6.4.1", ...whole({}) })).status, 401);
   // So have signed-in writes: read, and answered by the route.
@@ -290,14 +318,11 @@ test("64 open writes held by 32 visitors fill the form and the link; Auth's hook
   assert.match(JSON.parse(admin.body).message, /requis|invalid/i);
 });
 
-test("the hook's places filled leave the link served", async () => {
+test("every place of the hook held by a body that does not come: Auth's call is served, and so is the link", async () => {
   const HOOKS = WRITE_POOLS.hook;
-  await Promise.all(
-    Array.from({ length: HOOKS.max }, (_, i) =>
-      hold(HOOK, { visitor: `10.6.7.${1 + Math.floor(i / HOOKS.share)}` }),
-    ),
-  );
-  assert.equal((await write("POST", HOOK, { visitor: "10.6.7.99" })).status, 503);
+  await holdMany(HOOK, HOOKS.max, HOOKS.share);
+  // Unsigned: refused by the hook itself, once read.
+  assert.equal((await write("POST", HOOK, { visitor: "10.6.7.99", ...whole({}) })).status, 401);
   const link = await write("POST", LINK, { visitor: "10.6.7.1", ...whole({ action: "reject" }) });
   assert.equal(link.status, 404);
 });
@@ -345,21 +370,34 @@ test("an account without a role holds no place: 32 deletions announcing a body f
 
 // ---- A body that does not arrive ------------------------------------------------------
 
-test("a small body has its time to arrive: past it the write is answered 408, its connection closed and its place given back", async () => {
-  // The gate alone, with a deadline short enough to wait for.
+/** The gate alone in front of a form and a hook, with the figures a test names. */
+async function gateAlone(figures: Partial<typeof WRITE_POOLS>) {
   const small = Fastify();
-  small.register(writeGate, { bodyDeadlineMs: 150 });
-  small.post("/api/online-testimonies", async (req) => {
-    // A handler slower than the deadline: its request arrived whole, it is not cut.
+  small.register(writeGate, { pools: { ...WRITE_POOLS, ...figures } });
+  const route = async (req: { body: unknown }) => {
+    // A handler slower than any deadline here: its request arrived whole, it is not cut.
     if ((req.body as { slow?: boolean }).slow) await sleep(300);
     return { read: true };
-  });
+  };
+  small.post("/api/online-testimonies", route);
+  small.post(HOOK, route);
   await small.listen({ port: 0, host: "127.0.0.1" });
-  const to = (small.server.address() as { port: number }).port;
+  return {
+    to: (small.server.address() as { port: number }).port,
+    close: async () => {
+      for (const socket of sockets.splice(0)) socket.destroy();
+      await small.close();
+    },
+  };
+}
+
+const FORM = "/api/online-testimonies";
+
+test("a small body has its time to arrive: past it the write is answered 408, its connection closed and its place given back", async () => {
+  const { to, close } = await gateAlone({ open: { ...OPEN, bodyMs: 150 } });
   try {
-    const form = "/api/online-testimonies";
     const started = Date.now();
-    const late = await write("POST", form, { to, announced: 1000, sent: '{"slow":' });
+    const late = await write("POST", FORM, { to, announced: 1000, sent: '{"slow":' });
     assert.equal(late.status, 408);
     assert.equal(late.headers.connection, "close");
     assert.equal(JSON.parse(late.body).code, "body_timeout");
@@ -368,21 +406,70 @@ test("a small body has its time to arrive: past it the write is answered 408, it
 
     // Every place of the visitor held, then freed by the deadline alone.
     const held = Array.from({ length: OPEN.share }, () =>
-      write("POST", form, { to, announced: 1000, sent: "{" }),
+      write("POST", FORM, { to, announced: 1000, sent: "{" }),
     );
     await sleep(30);
-    assert.equal((await write("POST", form, { to, ...whole({}) })).status, 503);
+    assert.equal((await write("POST", FORM, { to, ...whole({}) })).status, 503);
     assert.deepEqual(
       (await Promise.all(held)).map((a) => a.status),
       held.map(() => 408),
     );
     await sleep(30);
-    assert.equal((await write("POST", form, { to, ...whole({}) })).status, 200);
+    assert.equal((await write("POST", FORM, { to, ...whole({}) })).status, 200);
 
-    const slow = await write("POST", form, { to, ...whole({ slow: true }) });
+    const slow = await write("POST", FORM, { to, ...whole({ slow: true }) });
     assert.equal(slow.status, 200);
   } finally {
-    for (const socket of sockets.splice(0)) socket.destroy();
-    await small.close();
+    await close();
+  }
+});
+
+test("each family has its own time: the hook's body is given up while the form's is still awaited", async () => {
+  const { to, close } = await gateAlone({
+    open: { ...OPEN, bodyMs: 2000 },
+    hook: { ...WRITE_POOLS.hook, bodyMs: 100 },
+  });
+  try {
+    const form = await hold(FORM, { to });
+    const hook = await hold(HOOK, { to });
+    assert.equal((await hook.answer).status, 408);
+    assert.ok(await pending(form.answer, 100));
+  } finally {
+    await close();
+  }
+});
+
+test("a full family takes a place back from an awaited body only: never from a write that arrived whole, never for a visitor whose share is full", async () => {
+  const { to, close } = await gateAlone({ open: { max: 2, share: 1, bodyMs: 5000 } });
+  try {
+    const a = await hold(FORM, { to, visitor: "10.6.8.1" });
+    const b = await hold(FORM, { to, visitor: "10.6.8.2" });
+    // The first visitor again: its own share is full, nobody gives a place up for it.
+    assert.equal(
+      (await write("POST", FORM, { to, visitor: "10.6.8.1", ...whole({}) })).status,
+      503,
+    );
+    assert.ok(await pending(a.answer, 50));
+    assert.ok(await pending(b.answer, 50));
+
+    // Two others, one after the other: each is read, in the place of the one that waited longest.
+    const c = write("POST", FORM, { to, visitor: "10.6.8.3", ...whole({ slow: true }) });
+    assert.equal((await a.answer).status, 503);
+    assert.ok(await pending(b.answer, 50));
+    const d = write("POST", FORM, { to, visitor: "10.6.8.4", ...whole({ slow: true }) });
+    assert.equal((await b.answer).status, 503);
+
+    // Both places now hold writes being worked on: a fifth visitor waits its turn.
+    const e = await write("POST", FORM, { to, visitor: "10.6.8.5", ...whole({}) });
+    assert.equal(e.status, 503);
+    assert.equal(e.headers["retry-after"], "1");
+    assert.deepEqual([(await c).status, (await d).status], [200, 200]);
+    await sleep(30);
+    assert.equal(
+      (await write("POST", FORM, { to, visitor: "10.6.8.5", ...whole({}) })).status,
+      200,
+    );
+  } finally {
+    await close();
   }
 });
