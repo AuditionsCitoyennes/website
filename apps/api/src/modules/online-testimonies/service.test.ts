@@ -142,12 +142,11 @@ test("a first testimony and a repeat of its week: the same 201, byte for byte; t
   assert.equal(first.statusCode, 201);
   await until(() => journal.length === 1, "the first testimony is journaled");
   const [link] = emailsTo("marie@exemple.fr");
-  assert.equal(JSON.parse(link.body).subject, "Validez votre témoignage");
+  // The subject's wording and how the Idempotency-Key is made from the token
+  // belong to the verification email (lib/email/verification.ts and its tests).
+  assert.match(JSON.parse(link.body).subject, /^Validez votre témoignage/);
   const [stored] = db.tables.testimonies;
-  assert.equal(
-    link.headers.get("idempotency-key"),
-    `online-testimony-${stored.verification_token}`,
-  );
+  assert.ok(link.headers.get("idempotency-key"), "the link's email has an Idempotency-Key");
   assert.ok(stored.verification_emailed_at, "the email the provider took is recorded");
   assert.equal(journal[0].p_action, "testimony_submitted");
 
