@@ -102,7 +102,10 @@ export interface ApproveRegistrationResult {
 }
 
 /** submit_online_testimony's refusals: the message of its PT429 errors.
- *  `weekly_limit` is raised in the 'raise' quota mode only. */
+ *  `weekly_limit` is raised in the 'raise' quota mode only. The others count
+ *  every accepted call, whether it stored a testimony or repeated an
+ *  address's week; `bucket_limit`: the visitor's calls of the last 24 hours
+ *  already went to as many town halls as allowed. */
 export type OnlineFormRefusal =
   "weekly_limit" | "visitor_limit" | "network_limit" | "site_limit" | "bucket_limit";
 
@@ -116,8 +119,9 @@ export type OnlineSubmitResult =
   | { duplicate: false; testimony_id: string; audition_id: string; audition_created: boolean }
   | { duplicate: true; notify: boolean };
 
-/** purge_expired(p_dry_run): what it removed, or would remove. `accounts` is
- *  -1 where the database does not let it delete accounts. */
+/** purge_expired(p_dry_run): what it removed, or would remove. `accounts` and
+ *  `auth_audit_entries` (the sign-in journal Auth keeps) are -1 where the
+ *  database does not let it delete them. */
 export interface PurgeCounts {
   dry_run: boolean;
   unsent_online_testimonies: number;
@@ -125,6 +129,7 @@ export interface PurgeCounts {
   quota_rows: number;
   form_hits: number;
   audit_entries: number;
+  auth_audit_entries: number;
   tokens: number;
   accounts: number;
 }
