@@ -20,7 +20,7 @@ import { invalidatePublicCaches } from "../../lib/publicCache";
 import { logAudit } from "../../lib/audit";
 import { frDate } from "../../lib/dates";
 import { EmailsDisabledError } from "../../lib/email/resend";
-import { sendVerificationEmails } from "../../lib/email/verification";
+import { sendOnlineVerificationEmail, sendVerificationEmails } from "../../lib/email/verification";
 import {
   auditionGone,
   createdTestimonyOf,
@@ -294,11 +294,16 @@ export async function fetchRecentOnlineTestimonies(
 
 // ---- Links ----------------------------------------------------------------
 
-/** The audition a verification email names. */
+/** The audition a verification email names: an online one's says its town hall's. */
 interface EmailContext {
+  title: string;
   location: string;
   date: string;
+  audition_en_ligne: boolean | null;
 }
+
+/** What the reads of a testimony's audition select, for its emails. */
+const EMAIL_CONTEXT = "title, location, date, audition_en_ligne";
 
 /** Why a link was not sent: the provider refused or did not answer, or one left less than a minute ago. */
 export type LinkOutcome =
@@ -306,13 +311,21 @@ export type LinkOutcome =
   | { sent: false; reason: "failed"; error: string }
   | { sent: false; reason: "recent" };
 
-/** One verification email; whether the provider accepted it, and its refusal otherwise. */
+/**
+ * One verification email; whether the provider accepted it, and its refusal
+ * otherwise. A testimony sent from the online form gets the form's email
+ * (its town hall, its 14 days), any other the one of an audition met in person.
+ */
 async function mailLink(
   to: { email: string; personName: string },
   token: string,
   audition: EmailContext | null,
 ): Promise<LinkOutcome> {
   try {
+    if (audition?.audition_en_ligne) {
+      await sendOnlineVerificationEmail(to.email, token, audition.location, audition.title);
+      return { sent: true };
+    }
     const report = await sendVerificationEmails(
       [{ email: to.email, personName: to.personName, verificationToken: token }],
       audition?.location ?? "",
@@ -489,7 +502,7 @@ export async function createTestimony(
   // email: without one, it would never be shown.
   const { data: audition } = await client
     .from("auditions")
-    .select("audition_en_ligne, title, location, date")
+    .select(EMAIL_CONTEXT)
     .eq("id", input.audition_id)
     .maybeSingle();
   if (audition?.audition_en_ligne && !email) return { kind: "onlineNeedsEmail" };
@@ -601,7 +614,7 @@ export async function updateTestimony(
   const { data: audition } = existing.audition_id
     ? await client
         .from("auditions")
-        .select("title, location, date")
+        .select(EMAIL_CONTEXT)
         .eq("id", existing.audition_id)
         .maybeSingle()
     : { data: null };
@@ -772,9 +785,14 @@ export async function resendVerification(
   if (error) return { kind: "fetchFailed", message: error.message };
   if (!t || t.verification_status !== "pending" || !t.email) return { kind: "notPending" };
   const { data: audition } = t.audition_id
-    ? await client.from("auditions").select("location, date").eq("id", t.audition_id).maybeSingle()
+    ? await client.from("auditions").select(EMAIL_CONTEXT).eq("id", t.audition_id).maybeSingle()
     : { data: null };
-  const rotate = !t.verification_emailed_at || expired(t.verification_issued_at, t.created_at);
+  // A new link unless the one it holds reached this address and is still valid;
+  // always for a testimony from the online form, whose email Resend sends once per link.
+  const rotate =
+    !t.verification_emailed_at ||
+    expired(t.verification_issued_at, t.created_at) ||
+    audition?.audition_en_ligne === true;
   const outcome = await sendLink(client, log, t, audition, rotate);
   if (outcome.sent) return { kind: "ok" };
   return outcome.reason === "recent"

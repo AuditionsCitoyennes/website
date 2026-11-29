@@ -581,3 +581,29 @@ test("a deletion sent twice at once: one removal, one journal line", async () =>
   assert.equal(row("testimonies", T_A), undefined);
   assert.equal(journal.filter((l) => l.p_target_id === T_A).length, 1);
 });
+
+test("an online testimony's email sent again (super admins): the form's email, with a new link", async () => {
+  const tid = id(32);
+  db.tables.testimonies.push(
+    testimony({
+      id: tid,
+      audition_id: ONLINE,
+      created_by: null,
+      ...pending("p@example.test"),
+      verification_emailed_at: null,
+    }),
+  );
+  const before = row("testimonies", tid)!.verification_token;
+  assert.equal(
+    (await call("adminA", "POST", `/api/testimonies/${tid}/resend-verification`)).statusCode,
+    404,
+  );
+  const res = await call("superAdmin", "POST", `/api/testimonies/${tid}/resend-verification`);
+  assert.equal(res.statusCode, 200, res.body);
+  const [sent] = up.of("resend");
+  assert.equal(sent.url.pathname, "/emails", "the form's single email, not the batch");
+  assert.match(sent.body, /Validez votre témoignage/);
+  const now = row("testimonies", tid)!;
+  assert.notEqual(now.verification_token, before);
+  assert.ok(sent.body.includes(String(now.verification_token)));
+});
