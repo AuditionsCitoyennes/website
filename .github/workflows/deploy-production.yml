@@ -409,11 +409,13 @@ jobs:
           facets=$(curl -sS --fail --max-time 30 -H @"$worker" "$URL/api/places/facets") ||
             fail "/api/places/facets does not answer the Worker's secret"
           jq -e '.themes | type == "array"' <<<"$facets" >/dev/null || fail "/api/places/facets: no themes"
-          # The map from the stored places: its groups carry lieuId.
-          code=$(curl -sS -o "$RUNNER_TEMP/map.json" -w '%{http_code}' --max-time 30 -H @"$worker" "$URL/api/map")
-          [ "$code" = 200 ] || fail "/api/map answers $code"
-          jq -e 'length == 0 or (.[0] | has("lieuId"))' "$RUNNER_TEMP/map.json" >/dev/null ||
-            fail "/api/map is the geocoder's build: are the place migrations on the production database?"
+          # The map's own read, from the stored places: it needs the place
+          # migrations on the production database. (/api/map is not served in
+          # production.)
+          code=$(curl -sS -o "$RUNNER_TEMP/places.json" -w '%{http_code}' --max-time 30 -H @"$worker" "$URL/api/places?unit=world")
+          [ "$code" = 200 ] || fail "/api/places?unit=world answers $code: are the place migrations on the production database?"
+          jq -e '.unit == "world"' "$RUNNER_TEMP/places.json" >/dev/null ||
+            fail "/api/places?unit=world is not the API's answer"
           # Production has no test outbox.
           code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -H @"$worker" "$URL/api/outbox")
           [ "$code" = 404 ] || fail "/api/outbox answers $code: production must not serve it"
