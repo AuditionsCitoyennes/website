@@ -1,19 +1,27 @@
 #!/usr/bin/env bash
-# The API on Scaleway Serverless Containers, for .github/workflows/deploy-staging.yml.
-# Everything it needs is created on the first run, then updated in place:
+# The API on Scaleway Serverless Containers, for .github/workflows/deploy-staging.yml
+# and deploy-production.yml (each its own project, registry, namespace and
+# container). Everything it needs is created on the first run, then updated in
+# place:
 #
 #   scaleway.sh registry   the private Container Registry namespace; prints its
 #                          endpoint (rg.<region>.scw.cloud/<name>)
+#   scaleway.sh image      the image the registry holds under the tag
+#                          $IMAGE_TAG, by its digest (<endpoint>/api@sha256:…);
+#                          fails if there is none
 #   scaleway.sh deploy     the Serverless Containers namespace and the API
 #                          container, set to $IMAGE; waits until $VERSION
 #                          answers on /health, then prints the container's URL
-#   scaleway.sh prune      keeps the $KEEP_TAGS latest image tags, deletes older ones
+#   scaleway.sh prune      keeps the $KEEP_TAGS latest image tags (5 at least),
+#                          deletes older ones
 #
 # Environment: SCW_SECRET_KEY, SCW_PROJECT_ID, SCW_REGION, REGISTRY_NAMESPACE;
-# for deploy also CONTAINERS_NAMESPACE, CONTAINER_NAME, IMAGE, VERSION,
-# MIN_SCALE, MAX_SCALE, MEMORY_MB. Every ENV_<NAME> variable becomes the
-# container's <NAME>, every SECRET_<NAME> a secret one; one whose value is
-# empty is left out, so an option nobody set never reaches the container.
+# for image also IMAGE_TAG; for deploy also CONTAINERS_NAMESPACE,
+# CONTAINER_NAME, IMAGE, VERSION, MIN_SCALE, MAX_SCALE, MEMORY_MB. Every
+# ENV_<NAME> variable becomes the container's <NAME>, every SECRET_<NAME> a
+# secret one; one whose value is empty is left out, so an option nobody set
+# never reaches the container. /health is asked with SECRET_PROXY_SECRET when
+# it is set: production shows its version only to a call that carries it.
 # Secret values and the API key reach curl on file descriptors only, never on
 # a command line, and are replaced by "***" in whatever is printed of an
 # answer of Scaleway's.
@@ -23,12 +31,15 @@ set -euo pipefail
 API=${SCW_API_URL:-https://api.scaleway.com}
 : "${SCW_SECRET_KEY:?}" "${SCW_PROJECT_ID:?}" "${SCW_REGION:?}" "${REGISTRY_NAMESPACE:?}"
 
-# The API key as a curl config line (--config -): curl reads it on its stdin,
-# so the key is in no process's arguments.
-auth_config() {
-  local key=${SCW_SECRET_KEY//\\/\\\\}
-  printf 'header = "X-Auth-Token: %s"\n' "${key//\"/\\\"}"
+# A header as a curl config line (--config -): curl reads it on its stdin, so
+# its value is in no process's arguments.
+header_config() { # NAME VALUE
+  local value=${2//\\/\\\\}
+  printf 'header = "%s: %s"\n' "$1" "${value//\"/\\\"}"
 }
+
+# The API key as such a line.
+auth_config() { header_config X-Auth-Token "$SCW_SECRET_KEY"; }
 
 # jq -c with one more function, `redacted`: its input text with every value
 # this script holds as a secret (the API key, each SECRET_<NAME>) replaced by
@@ -91,6 +102,33 @@ registry() {
   echo "$endpoint"
 }
 
+# The image under $IMAGE_TAG, by its digest: what a rollback deploys, as a
+# build's push gives it.
+image() {
+  : "${IMAGE_TAG:?}"
+  # A tag goes into a query string: Docker's tag characters only.
+  if ! [[ "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+    echo "::error::IMAGE_TAG is not an image tag" >&2
+    return 1
+  fi
+  local base="/registry/v1/regions/$SCW_REGION" namespaces ns endpoint id digest=""
+  namespaces=$(call GET "$base/namespaces?project_id=$SCW_PROJECT_ID&name=$REGISTRY_NAMESPACE&page_size=100")
+  ns=$(named namespaces id "$REGISTRY_NAMESPACE" <<<"$namespaces")
+  endpoint=$(named namespaces endpoint "$REGISTRY_NAMESPACE" <<<"$namespaces")
+  if [ -n "$ns" ]; then
+    id=$(call GET "$base/images?namespace_id=$ns&name=api&page_size=100" | named images id api)
+    if [ -n "$id" ]; then
+      digest=$(call GET "$base/images/$id/tags?name=$IMAGE_TAG&page_size=100" |
+        jq -r --arg tag "$IMAGE_TAG" '[.tags[] | select(.name == $tag and .status == "ready")][0].digest // empty')
+    fi
+  fi
+  if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "::error::the registry $REGISTRY_NAMESPACE holds no image api:$IMAGE_TAG" >&2
+    return 1
+  fi
+  echo "$endpoint/api@$digest"
+}
+
 # Waits while Scaleway is busy with the container; fails on "error", with
 # Scaleway's message as one JSON string (the secrets replaced, cut).
 wait_ready() { # CONTAINER-ID
@@ -112,11 +150,17 @@ wait_ready() { # CONTAINER-ID
   return 1
 }
 
+# The proxy's secret as a curl config line, nothing when it is not set.
+health_config() {
+  if [ -n "${SECRET_PROXY_SECRET:-}" ]; then header_config X-Proxy-Secret "$SECRET_PROXY_SECRET"; fi
+}
+
 # Waits until /health answers with $VERSION.
 wait_version() { # URL
   local seen
   for _ in $(seq 1 30); do
-    seen=$(curl -sS --max-time 10 "$1/health" 2>/dev/null | jq -r '.version // empty' 2>/dev/null || true)
+    seen=$(curl -sS --max-time 10 "$1/health" --config - < <(health_config) 2>/dev/null |
+      jq -r '.version // empty' 2>/dev/null || true)
     [ "$seen" = "$VERSION" ] && return 0
     sleep 10
   done
@@ -195,6 +239,11 @@ deploy() {
 
 prune() {
   : "${KEEP_TAGS:?}"
+  # Each kept image is a way back: never fewer than five.
+  if ! [[ "$KEEP_TAGS" =~ ^[0-9]{1,3}$ ]] || [ "$KEEP_TAGS" -lt 5 ]; then
+    echo "::error::KEEP_TAGS is the number of images to keep, 5 at least" >&2
+    return 1
+  fi
   local base="/registry/v1/regions/$SCW_REGION" ns image tags
   ns=$(call GET "$base/namespaces?project_id=$SCW_PROJECT_ID&name=$REGISTRY_NAMESPACE&page_size=100" |
     named namespaces id "$REGISTRY_NAMESPACE")
@@ -209,9 +258,9 @@ prune() {
 }
 
 case "${1:-}" in
-  registry | deploy | prune) "$1" ;;
+  registry | image | deploy | prune) "$1" ;;
   *)
-    echo "usage: $0 registry|deploy|prune" >&2
+    echo "usage: $0 registry|image|deploy|prune" >&2
     exit 2
     ;;
 esac

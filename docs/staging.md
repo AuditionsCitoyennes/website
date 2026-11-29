@@ -6,6 +6,9 @@ its web app on Cloudflare, at https://staging.auditionscitoyennes.com. No
 email leaves it: they all land in the site's « Emails de test »
 (`EMAIL_MODE=outbox`).
 
+Production is deployed by hand, by default with the commit staging runs:
+[docs/production.md](production.md).
+
 ## The API
 
 `.github/workflows/deploy-staging.yml` deploys it on every merge into `dev`
@@ -23,7 +26,7 @@ gives the URL, the version, and the Supabase Auth email hook's URL.
 | Images | Tagged with the commit; the 10 latest are kept |
 | Version | `/health` answers `version` (the commit) and, outside production, `ip`: the address the API sees, which must be the visitor's |
 
-`scripts/deploy/scaleway.sh` does the Scaleway part (`registry`, `deploy`,
+`scripts/deploy/scaleway.sh` does the Scaleway part (`registry`, `image`, `deploy`,
 `prune`), creating what is missing on the first run.
 
 ### Setup (once)
