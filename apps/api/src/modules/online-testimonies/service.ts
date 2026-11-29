@@ -315,7 +315,7 @@ export async function submitOnlineTestimony(
   const token = randomUUID();
   const place = await bucketPlace(townHall, log);
   const who = visitorKeys(ip);
-  const { data, error } = await client.rpc("submit_online_testimony", {
+  const args = {
     p_email_hash: emailFingerprint(input.email),
     p_person_name: sanitizeText(input.person_name) || "Anonyme",
     // The function takes NULL for no info; the generated type does not say so.
@@ -329,7 +329,6 @@ export async function submitOnlineTestimony(
     p_title: title,
     p_audition_content: `Témoignages déposés en ligne sur le site en ${month.name} ${month.year}, rattachés à la ${townHall.location}.`,
     p_token: token,
-    ...place,
     // A repeat of the address's week is reported, not refused: the answer
     // stays the same whatever the address.
     p_quota_mode: "report",
@@ -339,7 +338,14 @@ export async function submitOnlineTestimony(
     p_network_hourly_max: FORM_LIMITS.networkHourly,
     p_site_daily_max: FORM_LIMITS.siteDaily,
     p_visitor_bucket_daily_max: FORM_LIMITS.visitorTownHallsDaily,
-  });
+  };
+  let { data, error } = await client.rpc("submit_online_testimony", { ...args, ...place });
+  if (error?.code === "PGRST202" && Object.keys(place).length > 0) {
+    // A database whose function does not take the place yet (deploy order):
+    // the testimony is filed all the same, its bucket stale for the job.
+    log.warn({ err: error }, "online testimony: no place arguments in this database, bucket stale");
+    ({ data, error } = await client.rpc("submit_online_testimony", args));
+  }
   if (error) {
     // PT429: one of the limits, none of which looks at the address.
     if (error.code === "PT429") {
