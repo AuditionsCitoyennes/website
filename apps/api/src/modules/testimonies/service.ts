@@ -839,19 +839,24 @@ export async function deleteTestimonies(
     if (held.kind !== "ok") return held;
   }
 
-  const { error, count } = await client
-    .from("testimonies")
-    .delete({ count: "exact" })
-    .in(
-      "id",
-      found.map((t) => t.id),
-    );
-  if (error) return { kind: "dbError", message: error.message };
-  invalidatePublicCaches();
-  // Not for an id that matched nothing: the log only says what happened.
-  if (count === 0) return { kind: "ok", deleted: [], auditionsDeleted: [] };
-
+  // One at a time: each journal line says what this request removed. A
+  // refusal stops there; what went before it is logged all the same.
+  const deleted: typeof found = [];
+  let refused: string | null = null;
   for (const t of found) {
+    const { error, count } = await client
+      .from("testimonies")
+      .delete({ count: "exact" })
+      .eq("id", t.id);
+    if (error) {
+      refused = error.message;
+      break;
+    }
+    if (count !== 0) deleted.push(t);
+  }
+  if (deleted.length > 0) invalidatePublicCaches();
+
+  for (const t of deleted) {
     await logAudit(client, log, {
       actorId,
       action: "testimony_deleted",
@@ -867,8 +872,9 @@ export async function deleteTestimonies(
   // never leaves one empty): said to the page, which drops it from its list,
   // and logged.
   const auditionsDeleted: string[] = [];
+  const touched = new Set(deleted.map((t) => t.audition_id));
   for (const a of auditions) {
-    if (!(await auditionGone(client, a.id))) continue;
+    if (!touched.has(a.id) || !(await auditionGone(client, a.id))) continue;
     auditionsDeleted.push(a.id);
     await logAudit(client, log, {
       actorId,
@@ -878,7 +884,8 @@ export async function deleteTestimonies(
       metadata: { title: a.title, date: a.date, location: a.location, emptied: true },
     });
   }
-  return { kind: "ok", deleted: found.map((t) => t.id), auditionsDeleted };
+  if (refused !== null) return { kind: "dbError", message: refused };
+  return { kind: "ok", deleted: deleted.map((t) => t.id), auditionsDeleted };
 }
 
 // ---- Analysis -------------------------------------------------------------

@@ -571,3 +571,13 @@ test("removing the address takes the link and the wait with it", async () => {
     [null, null, null, null],
   );
 });
+
+test("a deletion sent twice at once: one removal, one journal line", async () => {
+  const answers = await Promise.all([
+    call("adminA", "DELETE", `/api/testimonies/${T_A}`),
+    call("adminA", "DELETE", `/api/testimonies/${T_A}`),
+  ]);
+  assert.ok(answers.every((r) => r.statusCode === 200 || r.statusCode === 404));
+  assert.equal(row("testimonies", T_A), undefined);
+  assert.equal(journal.filter((l) => l.p_target_id === T_A).length, 1);
+});
