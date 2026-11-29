@@ -31,6 +31,10 @@ export interface Unit {
   source: "insee" | "overture";
 }
 
+/** The units abroad of these checks: ids shaped as Overture's are (geo_units_id_shape). */
+export const BERLIN_REGION = "dbc00000-0000-4000-8000-0000000000a1";
+export const BERLIN = "dbc00000-0000-4000-8000-0000000000b1";
+
 /** Units of the fixtures: Lyon and its 7th arrondissement, and a German city. */
 export const UNITS: Unit[] = [
   {
@@ -88,7 +92,7 @@ export const UNITS: Unit[] = [
     source: "overture",
   },
   {
-    id: "db-check-de-region",
+    id: BERLIN_REGION,
     parent: "DE",
     level: "region",
     country: "DE",
@@ -97,8 +101,8 @@ export const UNITS: Unit[] = [
     source: "overture",
   },
   {
-    id: "db-check-de-locality",
-    parent: "db-check-de-region",
+    id: BERLIN,
+    parent: BERLIN_REGION,
     level: "locality",
     country: "DE",
     name: "Berlin",
@@ -514,7 +518,7 @@ export function checkPlacementSupport(): string[] {
     { lieu: "db:check lieu F", unit: "fr:com:75056", candidates: true },
     { lieu: "db:check lieu G", unit: "fr:com:75056", stale: true },
     { lieu: "db:check lieu H", unit: "fr:reg:11", precision: "region" },
-    { lieu: "db:check lieu I", unit: "db-check-de-locality", precision: "locality" },
+    { lieu: "db:check lieu I", unit: BERLIN, precision: "locality" },
     { lieu: "db:check lieu J", unit: null },
   ];
   const expected: Record<string, number> = { "69": 2, "75": 1 };

@@ -9,11 +9,16 @@
 // verification page, an admin on the auditions and testimonies they created,
 // a super admin on everyone's, the registrations, the roles and the journal.
 // It holds on every schema from the one before the access rules to the
-// current one, so it can be run after each migration of that set.
+// current one, so it can be run after each migration of that set. From the
+// schema that stores when a link was issued, it also follows a link through
+// its 14 days as the verification page counts them: a link sent again for an
+// older testimony is valid, on the page and in the database.
 //
 // checkOldAppLimits: what its key and its tokens do not do past those pages,
 // on the current schema. The public key reads published content and
-// calls the three by-token functions, nothing else; an admin neither reads
+// calls the three by-token functions, nothing else: of the testimonies sent
+// from the site's form it reads the validated ones, and neither it nor a
+// signed-in account lists the others; an admin neither reads
 // nor writes another admin's content; an account whose role was removed reads
 // none of its drafts; nobody validates a testimony or rewrites who wrote and
 // certified it; a role goes with its account and one super admin remains; an
@@ -21,94 +26,25 @@
 
 import { randomUUID } from "node:crypto";
 import { lit, sqlJson } from "./psql";
+import { accounts, as, calls, compare, reads, replay, says, uuid, uuids, writes } from "./steps";
 import { asAuthenticated } from "./writes";
 
-const SEEN = "pg_temp.old_app_seen";
-
-const as = (role: "anon" | "service_role") => `
-set local role ${role};
-set local request.jwt.claims = ${lit(JSON.stringify({ role }))};`;
-
-/** A statement as the current role: the rows it wrote, or the SQLSTATE that refused it. */
-const writes = (step: string, statement: string) => `
-do $step$
-declare n bigint;
-begin
-  ${statement};
-  get diagnostics n = row_count;
-  insert into ${SEEN} values (${lit(step)}, 'rows ' || n);
-exception when others then
-  insert into ${SEEN} values (${lit(step)}, 'refused ' || sqlstate);
-end $step$;`;
-
-/** A query (or a statement with RETURNING) as the current role: the rows it
- *  answers, those matching `only` when given, or the SQLSTATE that refused it. */
-const reads = (step: string, query: string, only = "true") => `
-do $step$
-declare n bigint;
-begin
-  with q as (${query}) select count(*) into n from q where ${only};
-  insert into ${SEEN} values (${lit(step)}, 'rows ' || n);
-exception when others then
-  insert into ${SEEN} values (${lit(step)}, 'refused ' || sqlstate);
-end $step$;`;
-
-/** A call that answers nothing, as the current role: done, or the SQLSTATE that refused it. */
-const calls = (step: string, call: string) => `
-do $step$
-begin
-  perform ${call};
-  insert into ${SEEN} values (${lit(step)}, 'done');
-exception when others then
-  insert into ${SEEN} values (${lit(step)}, 'refused ' || sqlstate);
-end $step$;`;
-
-/** One value as the current role, as text, or the SQLSTATE that refused it. */
-const says = (step: string, expression: string) => `
-do $step$
-begin
-  insert into ${SEEN} values (${lit(step)}, coalesce((${expression})::text, 'null'));
-exception when others then
-  insert into ${SEEN} values (${lit(step)}, 'refused ' || sqlstate);
-end $step$;`;
-
-type Seen = Record<string, string>;
-
-/** Runs the script in a rolled-back transaction; returns what each step saw. */
-function replay(script: string): Seen {
-  const [seen] = sqlJson<Seen>(`
-begin;
-create temp table old_app_seen (step text, outcome text) on commit drop;
-grant insert on ${SEEN} to anon, authenticated, service_role;
-${script}
-reset role;
-select coalesce(pg_catalog.jsonb_object_agg(step, outcome), '{}'::jsonb) from ${SEEN};
-rollback;`);
-  return seen;
-}
-
-function compare(seen: Seen, expected: Record<string, string>): string[] {
-  return Object.entries(expected)
-    .filter(([step, want]) => seen[step] !== want)
-    .map(([step, want]) => `${step}: ${seen[step] ?? "not run"}, expected ${want}`);
-}
-
-const uuid = (id: string) => `${lit(id)}::uuid`;
-const uuids = (ids: string[]) => `array[${ids.map(uuid).join(", ")}]`;
-
-/** Accounts as Auth stores them: confirmed, with the sign-up form's name. */
-const accounts = (list: { id: string; name: string; bio?: string }[]) => `
-insert into auth.users (id, aud, role, email, email_confirmed_at, created_at, raw_user_meta_data) values
-${list
-  .map(
-    (a) =>
-      `  (${lit(a.id)}, 'authenticated', 'authenticated', ${lit(`old-app-${a.id}@example.invalid`)}, pg_catalog.now(), pg_catalog.now(), ${lit(
-        JSON.stringify({ username: a.name, ...(a.bio === undefined ? {} : { bio: a.bio }) }),
-      )}::jsonb)`,
-  )
-  .join(",\n")};`;
-
 const ONLINE_CITYCODE = "old-app-check";
+
+/** Whether this schema stores when a testimony's link was issued. */
+function storesLinkTimes(): boolean {
+  const [stored] = sqlJson<boolean>(`
+select pg_catalog.to_jsonb(exists (
+  select 1 from pg_catalog.pg_attribute
+   where attrelid = 'public.testimonies'::pg_catalog.regclass
+     and attname = 'verification_issued_at' and not attisdropped));`);
+  return stored;
+}
+
+/** What the verification page does with a link's row: it shows the testimony
+ *  while `created_at` is at most 14 days old, and says the link expired past that. */
+const PAGE_SHOWS =
+  "verification_status = 'pending' and created_at > pg_catalog.now() - interval '14 days'";
 
 export function checkOldApp(): string[] {
   const [superAdmin, admin, other, leaving, removed, pending] = Array.from({ length: 6 }, () =>
@@ -128,6 +64,14 @@ export function checkOldApp(): string[] {
   const removedRole = randomUUID();
   const edits = { person_name: "Témoin relu", person_info: "Relu", content: "Texte relu" };
   const ours = uuids([theirs, theirDraft, online, mine, myDraft]);
+  // The link's 14 days: a testimony of the admin's saved 20 days ago, whose
+  // link is sent again today; a link 13 days 23 hours old; two of 14 days 1 hour.
+  const linkTimes = storesLinkTimes();
+  const [aged, nearlyExpired, expired, expiredToo] = Array.from({ length: 4 }, () => randomUUID());
+  const [agedToken, resentToken, nearlyToken, expiredToken, expiredTooToken] = Array.from(
+    { length: 5 },
+    () => randomUUID(),
+  );
 
   const seen = replay(`
 ${accounts([
@@ -302,6 +246,43 @@ ${says(
   `(select verification_status || ': ' || pg_catalog.array_to_string(topics, ',') from public.testimonies where id = ${uuid(first)})`,
 )}
 
+${
+  linkTimes
+    ? `
+-- A link's 14 days, counted from when it was issued. Rows saved earlier, as a
+-- database that has lived holds them: a row's link was issued when it was saved.
+insert into public.testimonies (id, audition_id, person_name, content, email, verification_status, verification_token, created_by, created_at) values
+  (${lit(aged)}, ${lit(mine)}, 'Fanny', 'Saisi il y a 20 jours', 'fanny@example.invalid', 'pending', ${lit(agedToken)}, ${lit(admin)}, pg_catalog.now() - interval '20 days'),
+  (${lit(nearlyExpired)}, ${lit(mine)}, 'Gilles', 'Lien de 13 jours 23 heures', 'gilles@example.invalid', 'pending', ${lit(nearlyToken)}, ${lit(admin)}, pg_catalog.now() - interval '13 days 23 hours'),
+  (${lit(expired)}, ${lit(mine)}, 'Hélène', 'Lien de 14 jours 1 heure', 'helene@example.invalid', 'pending', ${lit(expiredToken)}, ${lit(admin)}, pg_catalog.now() - interval '14 days 1 hour'),
+  (${lit(expiredToo)}, ${lit(mine)}, 'Ivan', 'Lien de 14 jours 1 heure', 'ivan@example.invalid', 'pending', ${lit(expiredTooToken)}, ${lit(admin)}, pg_catalog.now() - interval '14 days 1 hour');
+${as("anon")}
+${reads("anon: a link of 20 days, shown by the page (VerifyTestimony)", `select * from public.testimony_for_verification(${lit(agedToken)})`, PAGE_SHOWS)}
+${says("anon: validates by a link of 20 days", `public.verify_testimony_by_token(${lit(agedToken)}, null)`)}
+${reads("anon: a link of 13 days 23 hours, shown by the page (VerifyTestimony)", `select * from public.testimony_for_verification(${lit(nearlyToken)})`, PAGE_SHOWS)}
+${says("anon: validates by a link of 13 days 23 hours", `public.verify_testimony_by_token(${lit(nearlyToken)}, null)`)}
+${reads("anon: a link of 14 days 1 hour, shown by the page (VerifyTestimony)", `select * from public.testimony_for_verification(${lit(expiredToken)})`, PAGE_SHOWS)}
+${says("anon: validates by a link of 14 days 1 hour", `public.verify_testimony_by_token(${lit(expiredToken)}, null)`)}
+${says("anon: refuses by a link of 14 days 1 hour", `public.reject_testimony_by_token(${lit(expiredTooToken)})`)}
+reset role;
+${asAuthenticated(admin)}
+${writes(
+  "admin: sends a new link for the testimony of 20 days (TestimonyEditDialog)",
+  `update public.testimonies set verification_token = ${lit(resentToken)} where id = ${uuid(aged)}`,
+)}
+reset role;
+${as("anon")}
+${reads("anon: the new link, shown by the page (VerifyTestimony)", `select * from public.testimony_for_verification(${lit(resentToken)})`, PAGE_SHOWS)}
+${says("anon: validates by the new link", `public.verify_testimony_by_token(${lit(resentToken)}, null)`)}
+reset role;
+${says(
+  "the testimony of 20 days keeps the time it was saved",
+  `(select verification_status || ', saved 20 days ago: ' || (created_at = pg_catalog.now() - interval '20 days') from public.testimonies where id = ${uuid(aged)})`,
+)}
+delete from public.testimonies where id = any (${uuids([aged, nearlyExpired, expired, expiredToo])});
+`
+    : ""
+}
 -- A super admin, on everyone's content, the registrations, the roles and the journal.
 ${asAuthenticated(superAdmin)}
 ${says("super admin: is_super_admin", "public.is_super_admin()")}
@@ -456,6 +437,22 @@ reset role;`);
     "handle-registration: grants the role": "rows 1",
     "handle-registration: its 'registration_approved' line": "done",
     "super admin: the journal (AuditLogTable)": "rows 3",
+    ...(linkTimes
+      ? {
+          "anon: a link of 20 days, shown by the page (VerifyTestimony)": "rows 0",
+          "anon: validates by a link of 20 days": "false",
+          "anon: a link of 13 days 23 hours, shown by the page (VerifyTestimony)": "rows 1",
+          "anon: validates by a link of 13 days 23 hours": "true",
+          "anon: a link of 14 days 1 hour, shown by the page (VerifyTestimony)": "rows 0",
+          "anon: validates by a link of 14 days 1 hour": "false",
+          "anon: refuses by a link of 14 days 1 hour": "false",
+          "admin: sends a new link for the testimony of 20 days (TestimonyEditDialog)": "rows 1",
+          "anon: the new link, shown by the page (VerifyTestimony)": "rows 1",
+          "anon: validates by the new link": "true",
+          "the testimony of 20 days keeps the time it was saved":
+            "verified, saved 20 days ago: true",
+        }
+      : {}),
   });
 }
 
@@ -517,6 +514,10 @@ ${as("anon")}
 ${reads("anon: counts of drafts", "select audition_id from public.audition_testimony_counts", `audition_id = any (${drafts})`)}
 ${reads("anon: drafts", "select id from public.auditions", `id = any (${drafts})`)}
 ${reads("anon: a pending online testimony", "select id from public.testimonies", `id = ${uuid(onlinePending)}`)}
+${reads("anon: a validated online testimony", "select id from public.testimonies", `id = ${uuid(onlineValidated)}`)}
+${reads("anon: a pending in-person testimony", "select id from public.testimonies", `id = ${uuid(theirTestimony)}`)}
+${says("anon: the ids of the unvalidated online testimonies", "pg_catalog.cardinality(public.online_testimony_ids(true))")}
+${says("anon: the ids of the online testimonies", "pg_catalog.cardinality(public.online_testimony_ids(false))")}
 ${says("anon: has_role", `public.has_role('admin', ${uuid(admin)})`)}
 ${says("anon: verify_testimony", `public.verify_testimony('verify', ${lit(token)})`)}
 ${reads("anon: get_audit_log", "select * from public.get_audit_log()")}
@@ -539,6 +540,8 @@ ${asAuthenticated(pending)}
 ${calls("pending: an audit entry about itself", audit(pending, "account_deleted", pending))}
 ${calls("pending: a server's audit entry", audit(pending, "registration_approved", pending))}
 ${reads("pending: drafts", "select id from public.auditions", `id = any (${drafts})`)}
+${reads("pending: the online testimonies", "select id from public.testimonies", `id = any (${uuids([onlinePending, onlineValidated])})`)}
+${says("pending: the ids of the unvalidated online testimonies", "pg_catalog.cardinality(public.online_testimony_ids(true))")}
 ${reads("pending: audit_log", "select id from public.audit_log")}
 ${writes("pending: truncates audit_log", "truncate public.audit_log")}
 ${says("pending: has_role", `public.has_role('admin', ${uuid(admin)})`)}
@@ -558,6 +561,8 @@ ${writes("admin: deletes another admin's testimony", `delete from public.testimo
 ${writes("admin: deletes the testimonies of another admin's audition", `delete from public.testimonies where audition_id = ${uuid(theirs)}`)}
 ${writes("admin: edits another admin's audition", `update public.auditions set title = 'x' where id = ${uuid(theirs)}`)}
 ${writes("admin: deletes another admin's audition", `delete from public.auditions where id = ${uuid(theirs)}`)}
+${reads("admin: the online testimonies", "select id from public.testimonies", `id = any (${uuids([onlinePending, onlineValidated])})`)}
+${says("admin: the ids of the unvalidated online testimonies", "pg_catalog.cardinality(public.online_testimony_ids(true))")}
 ${writes("admin: edits an online testimony", `update public.testimonies set content = 'x' where id = ${uuid(onlineValidated)}`)}
 ${writes("admin: deletes an online testimony", `delete from public.testimonies where id = ${uuid(onlineValidated)}`)}
 ${writes("admin: moves an own testimony to another audition", `update public.testimonies set audition_id = ${uuid(theirs)} where id = ${uuid(myPending)}`)}
@@ -624,6 +629,7 @@ ${says(
 ${asAuthenticated(former)}
 ${reads("former admin: an own draft", "select id from public.auditions", `id = ${uuid(formerDraft)}`)}
 ${reads("former admin: the testimonies of that draft", "select id from public.testimonies", `id = ${uuid(formerTestimony)}`)}
+${reads("former admin: the online testimonies", "select id from public.testimonies", `id = any (${uuids([onlinePending, onlineValidated])})`)}
 ${reads("former admin: admin_testimonies", `select * from public.admin_testimonies(p_audition_id => ${uuid(formerDraft)})`)}
 ${writes("former admin: edits an own draft", `update public.auditions set title = 'x' where id = ${uuid(formerDraft)}`)}
 ${calls("former admin: an 'account_deleted' line", audit(former, "account_deleted", former))}
@@ -632,6 +638,9 @@ reset role;
 -- A super admin: everything on content, but no validation in a witness's place,
 -- and the last super admin role stays.
 ${asAuthenticated(superAdmin)}
+${reads("super admin: the online testimonies", "select id from public.testimonies", `id = any (${uuids([onlinePending, onlineValidated])})`)}
+${writes("super admin: edits a pending online testimony", `update public.testimonies set content = 'Relu' where id = ${uuid(onlinePending)}`)}
+${writes("super admin: deletes a pending online testimony", `delete from public.testimonies where id = ${uuid(onlinePending)}`)}
 ${writes("super admin: validates a pending testimony", `update public.testimonies set verification_status = 'verified' where id = ${uuid(theirTestimony)}`)}
 ${calls("super admin: a 'role_deleted' line with 3 kB", audit(superAdmin, "role_deleted", other, kb(3)))}
 ${calls("super admin: a 'role_deleted' line about a 65-character id", audit(superAdmin, "role_deleted", "x".repeat(65)))}
@@ -671,6 +680,10 @@ ${says(
     "anon: counts of drafts": "rows 0",
     "anon: drafts": "rows 0",
     "anon: a pending online testimony": "rows 0",
+    "anon: a validated online testimony": "rows 1",
+    "anon: a pending in-person testimony": "rows 1",
+    "anon: the ids of the unvalidated online testimonies": "refused 42501",
+    "anon: the ids of the online testimonies": "refused 42501",
     "anon: has_role": "refused 42501",
     "anon: verify_testimony": "refused 42501",
     "anon: get_audit_log": "refused 42501",
@@ -689,6 +702,8 @@ ${says(
     "pending: an audit entry about itself": "refused 42501",
     "pending: a server's audit entry": "refused 42501",
     "pending: drafts": "rows 0",
+    "pending: the online testimonies": "rows 1",
+    "pending: the ids of the unvalidated online testimonies": "refused 42501",
     "pending: audit_log": "refused 42501",
     "pending: truncates audit_log": "refused 42501",
     "pending: has_role": "refused 42501",
@@ -704,6 +719,8 @@ ${says(
     "admin: deletes the testimonies of another admin's audition": "rows 0",
     "admin: edits another admin's audition": "rows 0",
     "admin: deletes another admin's audition": "rows 0",
+    "admin: the online testimonies": "rows 2",
+    "admin: the ids of the unvalidated online testimonies": "refused 42501",
     "admin: edits an online testimony": "rows 0",
     "admin: deletes an online testimony": "rows 0",
     // Written, and the audition kept: see "the testimony the admin tried to move".
@@ -737,9 +754,13 @@ ${says(
     "who wrote and certified the testimony added in another's name": "true",
     "former admin: an own draft": "rows 0",
     "former admin: the testimonies of that draft": "rows 0",
+    "former admin: the online testimonies": "rows 1",
     "former admin: admin_testimonies": "refused 42501",
     "former admin: edits an own draft": "rows 0",
     "former admin: an 'account_deleted' line": "refused 42501",
+    "super admin: the online testimonies": "rows 2",
+    "super admin: edits a pending online testimony": "rows 1",
+    "super admin: deletes a pending online testimony": "rows 1",
     "super admin: validates a pending testimony": "refused 42501",
     "super admin: a 'role_deleted' line with 3 kB": "refused 22023",
     "super admin: a 'role_deleted' line about a 65-character id": "refused 42501",
