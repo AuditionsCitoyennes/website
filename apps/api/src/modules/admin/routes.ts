@@ -26,7 +26,7 @@ const registrationActionSchema = z.object({
 const integerParam = (min: number, max: number) =>
   z
     .string()
-    .regex(/^\d{1,6}$/, "Entier attendu")
+    .regex(/^\d{1,6}$/)
     .transform(Number)
     .pipe(z.number().int().min(min).max(max));
 const auditPageSchema = z.object({
