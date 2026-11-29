@@ -49,6 +49,8 @@ import {
 } from "../../lib/publicCache";
 import { clientKey, forceHits, refundHits, takeHits, type HitRule } from "../../lib/rateLimit";
 import { visitorIp } from "../../lib/visitor";
+import { adminClient } from "../../lib/supabase";
+import { ownedAuditionIds } from "../auditions/service";
 import { nudgePlacementJobFromRead } from "./placementJob";
 import {
   adminAuditionFilter,
@@ -809,14 +811,24 @@ export default async function placeReadRoutes(app: FastifyInstance) {
         isSuperAdmin ? null : req.user.id,
         timing,
       );
+      // A plain admin is told of the auditions they manage only.
+      const owned = isSuperAdmin ? null : await ownedAuditionIds(adminClient, req.user.id);
+      if (owned?.kind === "dbError") throw new Error(owned.message);
       timed(reply, "miss", timing, performance.now() - started);
       reply.header("Cache-Control", "no-store");
-      return data;
+      return owned ? ownMatches(data, owned.ids) : data;
     } catch (err) {
       timed(reply, "miss", timing, performance.now() - started);
       return replyError(req, reply, err);
     }
   });
+}
+
+/** The admin filter's answer, its matches cut down to the auditions of `ids`. */
+function ownMatches(data: unknown, ids: ReadonlySet<string>): unknown {
+  if (!isRecord(data) || !isRecord(data.matches)) return data;
+  const matches = Object.fromEntries(Object.entries(data.matches).filter(([id]) => ids.has(id)));
+  return { ...data, matches };
 }
 
 const COMMA = Buffer.from(",");

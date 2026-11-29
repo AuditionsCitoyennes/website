@@ -47,6 +47,8 @@ beforeEach(() => {
       location: "Villeurbanne",
       content: "",
       status: "published",
+      // The admin's own: a plain admin adds testimonies to their auditions only.
+      created_by: ADMIN,
     },
   ]);
 });
