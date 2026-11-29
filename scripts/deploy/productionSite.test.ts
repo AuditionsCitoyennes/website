@@ -3,9 +3,10 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { aliasOf, jsonc, siteHosts, stagingApiOrigin } from "./productionSite";
+import { aliasOf, jsonc, siteHosts, stagingApiOrigin, stagingHosts } from "./productionSite";
 
 const SCRIPT = fileURLToPath(new URL("./productionSite.ts", import.meta.url));
+const WRANGLER = fileURLToPath(new URL("../../apps/web/wrangler.jsonc", import.meta.url));
 
 test("before the switch: the rehearsal host alone, the public names left to the previous site", () => {
   assert.deepEqual(
@@ -90,6 +91,30 @@ test("a host is a lowercase name alone, and the rehearsal never takes a public o
   }
 });
 
+test("never a host the staging Worker holds, whether rehearsal or public", () => {
+  const taken = stagingHosts(readFileSync(WRANGLER, "utf8"));
+  assert.deepEqual(taken, ["staging.auditionscitoyennes.com"]);
+  assert.throws(
+    () =>
+      siteHosts(
+        { PROD_SITE_HOST: "www.auditionscitoyennes.com", PROD_REHEARSAL_HOST: taken[0] },
+        taken,
+      ),
+    /staging\.auditionscitoyennes\.com is the staging Worker's/,
+  );
+  assert.throws(
+    () =>
+      siteHosts({ PROD_SITE_HOST: "www.example.org", PROD_ATTACH_DOMAINS: "true" }, [
+        "example.org",
+      ]),
+    /example\.org is the staging Worker's/,
+  );
+  assert.deepEqual(
+    stagingHosts('{ "routes": ["a.example.org/*", { "pattern": "b.example.org" }] }'),
+    ["a.example.org", "b.example.org"],
+  );
+});
+
 test("jsonc: comments and trailing commas go, text inside strings stays", () => {
   assert.deepEqual(
     jsonc(`// head
@@ -103,8 +128,7 @@ test("jsonc: comments and trailing commas go, text inside strings stays", () => 
 });
 
 test("staging's API address: the top-level API_ORIGIN of the repository's wrangler.jsonc", () => {
-  const file = fileURLToPath(new URL("../../apps/web/wrangler.jsonc", import.meta.url));
-  assert.match(stagingApiOrigin(readFileSync(file, "utf8")), /^https:\/\/staging[a-z0-9-]*\./);
+  assert.match(stagingApiOrigin(readFileSync(WRANGLER, "utf8")), /^https:\/\/staging[a-z0-9-]*\./);
   assert.throws(
     () => stagingApiOrigin('{ "vars": { "API_ORIGIN": "http://x.example" } }'),
     /not an https origin/,
@@ -113,7 +137,7 @@ test("staging's API address: the top-level API_ORIGIN of the repository's wrangl
 
 test("the command: key=value lines for GITHUB_OUTPUT, or one error line and exit 1", () => {
   const run = (env: Record<string, string>) =>
-    spawnSync(process.execPath, ["--import", "tsx", SCRIPT, "hosts"], {
+    spawnSync(process.execPath, ["--import", "tsx", SCRIPT, "hosts", WRANGLER], {
       encoding: "utf8",
       env: { ...process.env, PROD_ATTACH_DOMAINS: "", PROD_REHEARSAL_HOST: "", ...env },
     });
