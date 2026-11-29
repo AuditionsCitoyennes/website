@@ -220,23 +220,53 @@ export type Database = {
           },
         ];
       };
+      online_form_hits: {
+        Row: {
+          bucket: string;
+          created_at: string;
+          id: number;
+          network_key: string | null;
+          visitor_key: string;
+        };
+        Insert: {
+          bucket: string;
+          created_at?: string;
+          id?: never;
+          network_key?: string | null;
+          visitor_key: string;
+        };
+        Update: {
+          bucket?: string;
+          created_at?: string;
+          id?: never;
+          network_key?: string | null;
+          visitor_key?: string;
+        };
+        Relationships: [];
+      };
       online_testimony_submissions: {
         Row: {
           created_at: string;
           email_hash: string;
+          held: boolean;
           id: number;
+          notified_at: string | null;
           testimony_id: string | null;
         };
         Insert: {
           created_at?: string;
           email_hash: string;
+          held?: boolean;
           id?: never;
+          notified_at?: string | null;
           testimony_id?: string | null;
         };
         Update: {
           created_at?: string;
           email_hash?: string;
+          held?: boolean;
           id?: never;
+          notified_at?: string | null;
           testimony_id?: string | null;
         };
         Relationships: [
@@ -267,8 +297,11 @@ export type Database = {
           themes_approx: boolean | null;
           topics: string[] | null;
           untagged: boolean | null;
+          verification_emailed_at: string | null;
+          verification_issued_at: string | null;
           verification_status: string | null;
           verification_token: string | null;
+          verified_at: string | null;
         };
         Insert: {
           audition_id?: string | null;
@@ -287,8 +320,11 @@ export type Database = {
           themes_approx?: boolean | null;
           topics?: string[] | null;
           untagged?: boolean | null;
+          verification_emailed_at?: string | null;
+          verification_issued_at?: string | null;
           verification_status?: string | null;
           verification_token?: string | null;
+          verified_at?: string | null;
         };
         Update: {
           audition_id?: string | null;
@@ -307,8 +343,11 @@ export type Database = {
           themes_approx?: boolean | null;
           topics?: string[] | null;
           untagged?: boolean | null;
+          verification_emailed_at?: string | null;
+          verification_issued_at?: string | null;
           verification_status?: string | null;
           verification_token?: string | null;
+          verified_at?: string | null;
         };
         Relationships: [
           {
@@ -386,6 +425,22 @@ export type Database = {
           verification_status: string;
         }[];
       };
+      approve_registration: {
+        Args: { p_dry_run?: boolean; p_user_id: string };
+        Returns: Json;
+      };
+      audit_entries: {
+        Args: { p_limit?: number; p_offset?: number };
+        Returns: {
+          action: string;
+          created_at: string;
+          id: string;
+          metadata: Json;
+          target_id: string;
+          target_type: string;
+          user_email: string;
+        }[];
+      };
       audition_results: {
         Args: {
           p_after?: Json;
@@ -437,6 +492,7 @@ export type Database = {
         Returns: boolean;
       };
       has_verified_testimony: { Args: { p_audition: string }; Returns: boolean };
+      hook_before_user_created: { Args: { event: Json }; Returns: Json };
       insert_audit_log: {
         Args: {
           p_action: string;
@@ -482,7 +538,38 @@ export type Database = {
       };
       place_facets: { Args: never; Returns: Json };
       placement_support: { Args: never; Returns: Json };
+      purge_expired: { Args: { p_dry_run?: boolean }; Returns: Json };
+      registration_candidates: {
+        Args: never;
+        Returns: {
+          bio: string;
+          created_at: string;
+          email: string;
+          email_confirmed_at: string;
+          has_password: boolean;
+          last_sign_in_at: string;
+          providers: string[];
+          user_id: string;
+          username: string;
+        }[];
+      };
       reject_testimony_by_token: { Args: { p_token: string }; Returns: boolean };
+      release_unsent_online_testimonies: {
+        Args: { p_min_age?: string };
+        Returns: number;
+      };
+      role_holders: {
+        Args: never;
+        Returns: {
+          created_at: string;
+          email: string;
+          id: string;
+          providers: string[];
+          role: string;
+          user_id: string;
+          username: string;
+        }[];
+      };
       submit_online_testimony: {
         Args: {
           p_audition_content: string;
@@ -495,14 +582,21 @@ export type Database = {
           p_locality_id?: string;
           p_location: string;
           p_month: string;
+          p_network_hourly_max?: number;
+          p_network_key?: string;
           p_person_info: string;
           p_person_name: string;
           p_place: Json;
           p_place_path?: string[];
           p_place_precision?: string;
           p_place_unit?: string;
+          p_quota_mode?: string;
+          p_site_daily_max?: number;
           p_title: string;
           p_token: string;
+          p_visitor_bucket_daily_max?: number;
+          p_visitor_hourly_max?: number;
+          p_visitor_key?: string;
         };
         Returns: Json;
       };
