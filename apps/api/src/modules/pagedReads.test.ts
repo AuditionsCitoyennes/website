@@ -330,22 +330,23 @@ const testimoniesOf = (auditionId: string, nulls: number) =>
 test("one audition's testimonies (admin): all 2,500, oldest first, the undated last", async () => {
   const id = uuid(99_999);
   // 1,300 undated: the second page ends on one.
-  tables.admin_testimonies = testimoniesOf(id, 1300);
+  tables.testimonies = testimoniesOf(id, 1300);
 
   const result = await services.testimonies.fetchTestimoniesForAudition(
-    services.supabase.publicClient,
+    services.supabase.adminClient,
     id,
   );
 
   assert.equal(result.kind, "ok");
   const ids = result.kind === "ok" ? result.testimonies.map((t) => t.id) : [];
-  const expected = sorted(tables.admin_testimonies, "created_at.asc,id.asc");
+  const expected = sorted(tables.testimonies, "created_at.asc,id.asc");
   assert.deepEqual(
     ids,
     expected.map((t) => t.id),
   );
-  const pages = reads("admin_testimonies");
+  const pages = reads("testimonies");
   assert.equal(pages[0].get("order"), "created_at.asc,id.asc");
+  assert.equal(pages[0].get("audition_id"), `eq.${id}`);
   const [dated, undated] = [999, 1999].map((i) => expected[i]);
   assert.deepEqual(
     pages.map((p) => p.get("or")),
@@ -362,17 +363,14 @@ test("public detail: below 1,000 testimonies, the embedded list as read, in one 
   tables.auditions = [{ id, title: "Audition", date: "2026-03-01", status: "published" }];
   tables.testimonies = testimoniesOf(id, 0).slice(0, 999);
 
-  const result = await services.auditions.fetchPublishedAudition(
-    services.supabase.publicClient,
-    id,
-  );
+  const result = await services.auditions.fetchPublishedAudition(services.supabase.adminClient, id);
 
   assert.equal(result.kind, "ok");
   assert.deepEqual(result.kind === "ok" && result.audition.testimonies, tables.testimonies);
   assert.equal(requests.length, 1);
   assert.equal(
     requests[0].searchParams.get("select"),
-    "*,testimonies(id,person_name,person_info,content,topics,verification_status,created_at)",
+    "id,title,date,location,content,status,audition_en_ligne,citycode,place,lat,lng,created_at,testimonies(id,person_name,person_info,content,topics,verification_status,created_at)",
   );
 });
 
@@ -390,10 +388,7 @@ test("public detail: a full embedded list is read again, whole, in the map panel
     })),
   ];
 
-  const result = await services.auditions.fetchPublishedAudition(
-    services.supabase.publicClient,
-    id,
-  );
+  const result = await services.auditions.fetchPublishedAudition(services.supabase.adminClient, id);
 
   assert.equal(result.kind, "ok");
   const ids = result.kind === "ok" ? result.audition.testimonies.map((t) => t.id) : [];

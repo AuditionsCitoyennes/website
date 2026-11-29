@@ -1,5 +1,5 @@
 import { ref, type Ref } from "vue";
-import type { Testimony } from "@ac/shared";
+import type { ManagedTestimony } from "@ac/shared";
 import { api, ApiError } from "@/shared/api/client";
 import { useToast } from "@/shared/ui/toast/useToast";
 import type { AdminAudition } from "./useAdminAuditions";
@@ -23,7 +23,7 @@ export function useTopicAnalysis({
 }: {
   auditions: Ref<AdminAudition[]>;
   selectedAudition: Ref<string | null>;
-  testimonies: Ref<Testimony[]>;
+  testimonies: Ref<ManagedTestimony[]>;
   fetchTestimonies: (auditionId: string) => Promise<void>;
   refreshMatches: () => void;
 }) {
@@ -32,7 +32,7 @@ export function useTopicAnalysis({
   const analyzingAll = ref(false);
   const analyzingMultiple = ref(false);
 
-  async function analyzeMissing(list: Testimony[]): Promise<number> {
+  async function analyzeMissing(list: ManagedTestimony[]): Promise<number> {
     let analyzed = 0;
     for (const t of list.filter((x) => !x.topics || x.topics.length === 0)) {
       try {
@@ -81,7 +81,7 @@ export function useTopicAnalysis({
     let totalAuditions = 0;
     try {
       for (const audition of auditions.value) {
-        const list = await api.get<Testimony[]>(
+        const list = await api.get<ManagedTestimony[]>(
           `/api/testimonies/for-audition/${audition.id}`,
           true,
         );

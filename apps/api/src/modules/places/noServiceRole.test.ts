@@ -121,3 +121,67 @@ test("the boot prewarm without the service role: nothing asked", async () => {
   assert.deepEqual(warnings, []);
   assert.deepEqual(db.requests, []);
 });
+
+test("the admin routes of auditions and testimonies without the service role: 503, nothing read or written", async () => {
+  const ADMIN = "00000000-0000-4000-8000-0000000000a1";
+  db.users = { ...db.users, [ADMIN]: { email: "admin@example.test" } };
+  db.rpcs.is_admin = () => true;
+  db.rpcs.is_super_admin = () => true;
+  const { ADMIN_UNAVAILABLE } = await import("../auditions/ownership");
+  const { buildServer } = await import("../../server");
+  const app = buildServer();
+  await app.ready();
+  const one = "00000000-0000-4000-8000-000000000001";
+  db.requests = [];
+  try {
+    for (const [method, url, payload] of [
+      ["GET", "/api/auditions/admin/list", undefined],
+      ["POST", "/api/auditions", { title: "A", date: "2026-11-01", location: "Lyon" }],
+      ["PATCH", `/api/auditions/${one}`, { title: "B" }],
+      ["DELETE", `/api/auditions/${one}`, undefined],
+      ["GET", "/api/testimonies/admin/filterable", undefined],
+      ["GET", "/api/testimonies/admin/online-recent", undefined],
+      ["POST", "/api/testimonies/admin/delete-many", { ids: [one] }],
+      ["GET", `/api/testimonies/for-audition/${one}`, undefined],
+      ["POST", "/api/testimonies", { audition_id: one, person_name: "A", content: "B" }],
+      ["PATCH", `/api/testimonies/${one}`, { content: "C" }],
+      ["DELETE", `/api/testimonies/${one}`, undefined],
+      ["POST", `/api/testimonies/${one}/resend-verification`, undefined],
+    ] as const) {
+      const res = await app.inject({
+        method,
+        url,
+        payload,
+        headers: { authorization: `Bearer ${fakeToken(ADMIN)}` },
+      });
+      assert.equal(res.statusCode, 503, `${method} ${url}`);
+      assert.equal(res.json().message, ADMIN_UNAVAILABLE);
+    }
+    assert.deepEqual(
+      db.requests.filter(
+        (r) =>
+          r.url.pathname.startsWith("/rest/v1/") && !r.url.pathname.startsWith("/rest/v1/rpc/is_"),
+      ),
+      [],
+      "the session and the roles only",
+    );
+  } finally {
+    await app.close();
+  }
+});
+
+test("the public reads of auditions and testimonies without the service role: the public key", async () => {
+  const { buildServer } = await import("../../server");
+  const app = buildServer();
+  await app.ready();
+  db.requests = [];
+  try {
+    await app.inject({ url: "/api/auditions/00000000-0000-4000-8000-000000000001" });
+    await app.inject({ url: "/api/testimonies" });
+    const reads = db.requests.filter((r) => /\/(auditions|testimonies)$/.test(r.url.pathname));
+    assert.ok(reads.length > 0);
+    assert.ok(reads.every((r) => r.apikey === "anon"));
+  } finally {
+    await app.close();
+  }
+});

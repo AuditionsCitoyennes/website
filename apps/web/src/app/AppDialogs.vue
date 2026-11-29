@@ -41,9 +41,9 @@ function onAuditionCreated() {
 // Signed out (or no longer an admin): the popup goes, and does not come back
 // open — with someone's draft in it — at the next sign-in.
 watch(
-  () => auth.isAdmin,
-  (isAdmin) => {
-    if (isAdmin) return;
+  () => auth.isAdmin || auth.isSuperAdmin,
+  (approved) => {
+    if (approved) return;
     createAudition.hide();
     // The next sign-in mounts the popup anew, and loads it again.
     dialogUnavailable.value = false;
@@ -53,7 +53,7 @@ watch(
 
 <template>
   <CreateAuditionDialog
-    v-if="auth.isAdmin"
+    v-if="auth.isAdmin || auth.isSuperAdmin"
     :open="createAudition.open.value"
     @close="createAudition.hide"
     @created="onAuditionCreated"

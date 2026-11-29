@@ -6,7 +6,7 @@ import {
   testimonyInputSchema,
   type BanPick,
 } from "@ac/shared";
-import { api, ApiError } from "@/shared/api/client";
+import { apiFetch, ApiError } from "@/shared/api/client";
 import { useToast } from "@/shared/ui/toast/useToast";
 import ModalDialog from "@/shared/ui/dialog/ModalDialog.vue";
 import LocationCombobox, { type LocationPick } from "./LocationCombobox.vue";
@@ -21,6 +21,9 @@ const emit = defineEmits<{
 
 const { toast } = useToast();
 const loading = ref(false);
+// The creation's Idempotency-Key, kept until this audition is created: the
+// same audition sent again (a retry after a lost answer) is not created twice.
+let creationKey = crypto.randomUUID();
 
 interface DraftTestimony {
   /** Stable identity (the position changes when one is removed). */
@@ -229,35 +232,51 @@ async function handleCreate() {
 
   loading.value = true;
   try {
-    const result = await api.post<{ emailReport: { success: boolean; failed: number } | null }>(
-      "/api/auditions",
-      {
+    const result = await apiFetch<{
+      emailReport: { success: boolean; failed: number } | null;
+    }>("/api/auditions", {
+      method: "POST",
+      auth: true,
+      headers: { "Idempotency-Key": creationKey },
+      body: JSON.stringify({
         ...form.value,
         ...(pick.value ? { place: pick.value } : {}),
         testimonies: testimonies.map(payloadOf),
         ...(testimonies.length > 0 ? { consent_certified: true } : {}),
-      },
-    );
+      }),
+    });
     toast({ title: "Succès!", description: "Audition créée avec succès" });
     if (result.emailReport && !result.emailReport.success) {
       toast({
         title: "Attention",
-        description: `${result.emailReport.failed} email(s) de vérification n'ont pas pu être envoyés`,
+        description: `${result.emailReport.failed} email(s) de vérification n'ont pas pu être envoyés : renvoyez-les depuis la liste de ses témoignages`,
         variant: "destructive",
       });
     }
-    form.value = { title: "", date: "", location: "", content: "", status: "published" };
-    pick.value = null;
-    draftTestimonies.value = [];
-    certified.value = false;
-    step.value = 0;
-    emit("created");
-    emit("close");
+    created();
   } catch (e) {
+    // Sent before, and created then (its answer was lost): it is in the list.
+    if (e instanceof ApiError && e.code === "already_created") {
+      toast({ title: "Audition déjà créée", description: "Elle figure dans la liste." });
+      created();
+      return;
+    }
     fail(e instanceof ApiError ? e.message : "Une erreur est survenue");
   } finally {
     loading.value = false;
   }
+}
+
+/** The audition is created: the form starts afresh, the lists are told. */
+function created() {
+  creationKey = crypto.randomUUID();
+  form.value = { title: "", date: "", location: "", content: "", status: "published" };
+  pick.value = null;
+  draftTestimonies.value = [];
+  certified.value = false;
+  step.value = 0;
+  emit("created");
+  emit("close");
 }
 
 // Reopened, the dialog starts on the audition again — with whatever had been

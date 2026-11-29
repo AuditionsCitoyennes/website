@@ -1,5 +1,5 @@
 import { computed, ref, watch, type Ref } from "vue";
-import type { Testimony } from "@ac/shared";
+import type { ManagedTestimony } from "@ac/shared";
 import { api, ApiError } from "@/shared/api/client";
 import { useToast } from "@/shared/ui/toast/useToast";
 import { placementNote } from "./placement";
@@ -26,7 +26,7 @@ export function useAuditionPopup(
   // The audition whose popup is open (its line or its eye button was clicked),
   // and its testimonies, shown in there.
   const selectedAudition = ref<string | null>(null);
-  const testimonies = ref<Testimony[]>([]);
+  const testimonies = ref<ManagedTestimony[]>([]);
   // Until the first answer for this audition: not to be read as "it has none".
   const loadingTestimonies = ref(false);
   /** The audition whose edit form is open (AuditionEditDialog): only ever from the popup. */
@@ -58,7 +58,10 @@ export function useAuditionPopup(
 
   async function fetchTestimonies(auditionId: string) {
     try {
-      const rows = await api.get<Testimony[]>(`/api/testimonies/for-audition/${auditionId}`, true);
+      const rows = await api.get<ManagedTestimony[]>(
+        `/api/testimonies/for-audition/${auditionId}`,
+        true,
+      );
       // Drop responses that no longer match the expanded audition (the user
       // switched or collapsed while the request was in flight).
       if (selectedAudition.value !== auditionId) return;
