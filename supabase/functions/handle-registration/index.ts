@@ -69,6 +69,20 @@ const notDecidable = (outcome: Outcome) =>
 /** Thrown when the database does not have approve_registration yet. */
 class NotMigrated extends Error {}
 
+/** Decisions under way, by account: one at a time on an account in this worker. */
+const decisions = new Map<string, Promise<unknown>>();
+
+async function oneDecisionAt<T>(userId: string, decide: () => Promise<T>): Promise<T> {
+  const before = decisions.get(userId) ?? Promise.resolve();
+  const mine = before.catch(() => undefined).then(decide);
+  decisions.set(userId, mine);
+  try {
+    return await mine;
+  } finally {
+    if (decisions.get(userId) === mine) decisions.delete(userId);
+  }
+}
+
 function escapeHtml(s: string): string {
   return s
     .replaceAll("&", "&amp;")
@@ -285,7 +299,7 @@ const handler = async (req: Request): Promise<Response> => {
       }
     };
 
-    if (action === "approve") {
+    const approve = async (): Promise<Response> => {
       const check = await registration(true);
       if (check.outcome !== "approvable") return notDecidable(check.outcome);
       if (check.has_password) await replacePassword();
@@ -311,22 +325,26 @@ const handler = async (req: Request): Promise<Response> => {
       }
       await send(address, approvalEmail(greetingName(done.username, address), link));
       return json({ success: true, action: "approved" });
-    }
+    };
 
-    if (userId === callerId) {
-      return json({ error: "Vous ne pouvez pas refuser votre propre compte." }, 409);
-    }
-    const check = await registration(true);
-    if (check.outcome !== "approvable" && check.outcome !== "unverified_identity") {
-      return notDecidable(check.outcome);
-    }
-    const { error: deleteError } = await adminClient.auth.admin.deleteUser(userId);
-    if (deleteError?.status === 404) return notDecidable("not_found");
-    if (deleteError) throw new Error(`account deletion: ${deleteError.message}`);
-    const address = check.email as string;
-    await journal("registration_declined", check);
-    await send(address, declineEmail(greetingName(check.username, address)));
-    return json({ success: true, action: "declined" });
+    const decline = async (): Promise<Response> => {
+      if (userId === callerId) {
+        return json({ error: "Vous ne pouvez pas refuser votre propre compte." }, 409);
+      }
+      const check = await registration(true);
+      if (check.outcome !== "approvable" && check.outcome !== "unverified_identity") {
+        return notDecidable(check.outcome);
+      }
+      const { error: deleteError } = await adminClient.auth.admin.deleteUser(userId);
+      if (deleteError?.status === 404) return notDecidable("not_found");
+      if (deleteError) throw new Error(`account deletion: ${deleteError.message}`);
+      const address = check.email as string;
+      await journal("registration_declined", check);
+      await send(address, declineEmail(greetingName(check.username, address)));
+      return json({ success: true, action: "declined" });
+    };
+
+    return await oneDecisionAt(userId, () => (action === "approve" ? approve() : decline()));
   } catch (error) {
     if (error instanceof NotMigrated) {
       console.error("handle-registration: approve_registration is missing from the database");
