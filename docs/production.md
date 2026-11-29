@@ -337,10 +337,12 @@ migration pull request says how it was checked and how it is undone).
 
 **3. The rehearsal is green on the commit you deploy** (above).
 
-**4. Note the DNS records.** Cloudflare → DNS → Records: write down the
-`A` records of `auditionscitoyennes.com` and the `CNAME` of `www` (the
-previous site's), each with its value, its proxy status (grey or orange cloud)
-and its TTL. They are the way back.
+**4. Note the DNS records.** Cloudflare → DNS → Records: write down every
+record of `auditionscitoyennes.com` and of `www` that the previous site uses
+(`A`, `AAAA` and `CNAME`), each with its value, its proxy status (grey or
+orange cloud) and its TTL. They are the way back. The rehearsal only proved
+the replacement of a `CNAME`; the bare domain's address records are replaced
+for the first time here.
 
 **5. The switch.**
 `gh variable set PROD_ATTACH_DOMAINS --body true`, then run the workflow,
@@ -359,9 +361,12 @@ public names from the previous site's records and checks the result.
   proxy status, TTL). Then `gh variable delete PROD_ATTACH_DOMAINS` and run
   `target: both` with the same `commit`: the Worker returns to the rehearsal
   host and the API's `WEB_ORIGIN` and email links to it.
-- *If the run stops at the site job's Deploy step*, the public names never
-  moved, but the API already serves the public origin: `gh variable delete
-  PROD_ATTACH_DOMAINS`, then `target: api` with the same `commit`.
+- *If the run stops at the site job's Deploy step*: the domains are attached
+  at the end of that step, so first look at Cloudflare → DNS and at
+  `auditions-production` → Domains & Routes. If either public name moved, use
+  the first undo above. If neither did, the API already serves the public
+  origin: `gh variable delete PROD_ATTACH_DOMAINS`, then `target: api` with the
+  same `commit`.
 
 Both sites use the same database, so nothing written on either side during
 the switch is lost or needs merging.
