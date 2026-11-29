@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import type { PendingRegistration } from "@ac/shared";
+import type { PendingRegistration, RegistrationDecision } from "@ac/shared";
 import { api, ApiError } from "@/shared/api/client";
 import { useToast } from "@/shared/ui/toast/useToast";
 import { usePendingRegistrations } from "./usePendingRegistrations";
+import { signInMethods, signsInWithPassword } from "./signInMethods";
 import { formatDateShort } from "@/shared/format/dates";
 
 const emit = defineEmits<{
@@ -16,28 +17,37 @@ const { toast } = useToast();
 const { registrations, loading, failed, refresh, remove } = usePendingRegistrations();
 const processingUserId = ref<string | null>(null);
 
+/** What the toast adds when the person could not be told by email. */
+function unsentEmail(action: "approve" | "decline", reg: PendingRegistration): string {
+  const hint =
+    action === "approve" && signsInWithPassword(reg.providers)
+      ? " Elle choisira son mot de passe avec « Mot de passe oublié »."
+      : "";
+  return ` L'email n'a pas pu être envoyé : prévenez la personne vous-même.${hint}`;
+}
+
+// The address names the person: the name is what they typed themselves.
 async function handle(action: "approve" | "decline", reg: PendingRegistration) {
-  const name = reg.username || reg.email;
   if (
     action === "decline" &&
-    !confirm(`Êtes-vous sûr de vouloir refuser l'inscription de ${name} ?`)
+    !confirm(`Êtes-vous sûr de vouloir refuser l'inscription de ${reg.email} ?`)
   ) {
     return;
   }
 
   processingUserId.value = reg.user_id;
   try {
-    await api.post(`/api/admin/registrations/${reg.user_id}`, {
+    // Only the decision: the server reads the account itself.
+    const result = await api.post<RegistrationDecision>(`/api/admin/registrations/${reg.user_id}`, {
       action,
-      email: reg.email,
-      username: reg.username,
     });
+    const done =
+      action === "approve"
+        ? `${reg.email} a été ajouté(e) comme administrateur.`
+        : `L'inscription de ${reg.email} a été refusée.`;
     toast({
       title: action === "approve" ? "Inscription acceptée" : "Inscription refusée",
-      description:
-        action === "approve"
-          ? `${name} a été ajouté(e) comme administrateur`
-          : `L'inscription de ${name} a été refusée`,
+      description: result.emailSent ? done : done + unsentEmail(action, reg),
     });
     remove(reg.user_id);
     await refresh();
@@ -48,6 +58,8 @@ async function handle(action: "approve" | "decline", reg: PendingRegistration) {
       description: e instanceof ApiError ? e.message : "Une erreur est survenue",
       variant: "destructive",
     });
+    // The account changed since the list was read (gone, confirmed, given a role).
+    if (e instanceof ApiError && e.status === 409) await refresh();
   } finally {
     processingUserId.value = null;
   }
@@ -66,10 +78,17 @@ async function handle(action: "approve" | "decline", reg: PendingRegistration) {
     <div v-else-if="registrations.length > 0" class="list">
       <div v-for="reg in registrations" :key="reg.user_id" class="row">
         <div class="row-info">
-          <p class="row-name">{{ reg.username || "Sans nom" }}</p>
           <p class="row-email">{{ reg.email }}</p>
-          <p v-if="reg.bio" class="row-bio">{{ reg.bio }}</p>
-          <p class="row-date">Inscrit le {{ formatDateShort(reg.created_at) }}</p>
+          <p class="row-meta">
+            Inscrit le {{ formatDateShort(reg.created_at) }} · adresse confirmée le
+            {{ formatDateShort(reg.email_confirmed_at) }}
+          </p>
+          <p class="row-meta">Connexion : {{ signInMethods(reg.providers) }}</p>
+          <div class="declared">
+            <p class="declared-label">Nom et présentation déclarés par la personne</p>
+            <p class="row-name">{{ reg.username || "Sans nom" }}</p>
+            <p v-if="reg.bio" class="row-bio">{{ reg.bio }}</p>
+          </div>
         </div>
         <div class="row-actions">
           <button
@@ -126,14 +145,33 @@ async function handle(action: "approve" | "decline", reg: PendingRegistration) {
   min-width: 0;
 }
 
-.row-name {
+.row-email {
   font-weight: 600;
   color: hsl(var(--foreground));
+  overflow-wrap: anywhere;
 }
 
-.row-email {
-  font-size: var(--text-ui);
+.row-meta {
+  font-size: var(--text-caption);
   color: hsl(var(--muted-foreground));
+  margin-top: 0.25rem;
+}
+
+.declared {
+  margin-top: 0.6rem;
+  padding-left: 0.6rem;
+  border-left: 2px solid hsl(var(--border));
+}
+
+.declared-label {
+  font-size: var(--text-caption);
+  color: hsl(var(--muted-foreground));
+}
+
+.row-name {
+  font-size: var(--text-ui);
+  color: hsl(var(--foreground));
+  overflow-wrap: anywhere;
 }
 
 .row-bio {
@@ -144,12 +182,6 @@ async function handle(action: "approve" | "decline", reg: PendingRegistration) {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-}
-
-.row-date {
-  font-size: var(--text-caption);
-  color: hsl(var(--muted-foreground));
-  margin-top: 0.25rem;
 }
 
 .row-actions {
