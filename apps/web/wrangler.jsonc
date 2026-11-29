@@ -1,8 +1,9 @@
 // The web app on Cloudflare Workers: its files (dist/, built by
 // `npm run build --workspace=@ac/web`) served by Cloudflare, /api/* through
-// worker/index.ts to the API. Deployed by .github/workflows/deploy-staging-web.yml
-// (setup: docs/staging.md). For now staging only; production will get its own
-// environment here.
+// worker/index.ts to the API. The top level is staging, deployed by
+// .github/workflows/deploy-staging-web.yml (setup: docs/staging.md);
+// env.production is production, deployed by deploy-production.yml
+// (`wrangler deploy --env production`, docs/production.md).
 {
   "name": "auditions-staging",
   "main": "./worker/index.ts",
@@ -23,4 +24,23 @@
     "API_ORIGIN": "https://staging325b852a-auditions-api.functions.fnc.fr-par.scw.cloud",
   },
   "observability": { "enabled": true },
+  "env": {
+    // Its own Worker, on no Cloudflare address of its own: neither
+    // workers.dev nor a preview URL, and no Access in front of it — the
+    // public site. An environment takes the top level's routes unless it
+    // says otherwise: none here. The deploy names its custom domains
+    // (--domain): the rehearsal host until switch day, then the public host
+    // and its other name, as PROD_ATTACH_DOMAINS says (docs/production.md).
+    "production": {
+      "name": "auditions-production",
+      "routes": [],
+      "workers_dev": false,
+      "preview_urls": false,
+      // The production API's own address, given by the deploy
+      // (--var API_ORIGIN:…, from the variable PROD_API_ORIGIN). Empty, the
+      // Worker answers /api/* with a 502.
+      "vars": { "API_ORIGIN": "" },
+      "observability": { "enabled": true },
+    },
+  },
 }
