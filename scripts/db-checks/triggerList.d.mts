@@ -43,6 +43,7 @@ export function checkCatalog(
   text: string,
   list?: TriggerList,
   log?: Pick<Console, "log" | "error">,
+  annotate?: string,
 ): number;
 
 export function main(

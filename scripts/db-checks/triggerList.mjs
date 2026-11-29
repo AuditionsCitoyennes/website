@@ -147,11 +147,12 @@ export function compareTriggers(list, found) {
 
 /**
  * Compares the catalog query's output with the list; returns the exit code.
+ * Each finding's line starts with `annotate` (the command line passes
+ * GitHub's error annotation when it runs in a workflow).
  * @param {string} text
  */
-export function checkCatalog(text, list = readTriggerList(), log = console) {
+export function checkCatalog(text, list = readTriggerList(), log = console, annotate = "") {
   const schemas = list.schemas.join(", ");
-  const annotate = process.env.GITHUB_ACTIONS === "true" ? "::error::" : "";
   /** @type {Catalog} */
   let catalog;
   try {
@@ -200,7 +201,8 @@ export function main(args, list = readTriggerList(), log = console, write = proc
       log.error(`cannot read ${args[0]}: ${e.message}`);
       return 1;
     }
-    return checkCatalog(text, list, log);
+    const annotate = process.env.GITHUB_ACTIONS === "true" ? "::error::" : "";
+    return checkCatalog(text, list, log, annotate);
   }
   log.error("Usage: node scripts/db-checks/triggerList.mjs --query | <query output file>");
   return 2;

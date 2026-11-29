@@ -246,3 +246,16 @@ test("the committed list is well formed", () => {
     assert.ok(sql.includes(t.trigger), `${t.migration} names ${t.trigger}`);
   }
 });
+
+test("each finding's line carries the annotation it is given, the summary none", () => {
+  const c = captured();
+  assert.equal(
+    checkCatalog(psqlLine([PROFILE_BOUND, STRAY, KEEP_ONE]), LIST, c.log, "::error::"),
+    1,
+  );
+  assert.equal(
+    c.err[0],
+    "::error::unknown trigger stray_trigger on auth.users (runs public.stray_fn): no migration creates it",
+  );
+  assert.doesNotMatch(c.err.at(-1) ?? "", /^::error::/);
+});
