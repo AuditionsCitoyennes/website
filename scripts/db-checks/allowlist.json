@@ -33,7 +33,6 @@
       "public.is_admin()",
       "public.is_online_audition(p_audition uuid)",
       "public.is_super_admin()",
-      "public.online_testimony_ids(p_unverified_only boolean)",
       "public.reject_testimony_by_token(p_token text)",
       "public.testimony_for_verification(p_token text)",
       "public.verify_testimony_by_token(p_token text, p_edits jsonb)"
@@ -50,7 +49,6 @@
       "public.is_admin()",
       "public.is_online_audition(p_audition uuid)",
       "public.is_super_admin()",
-      "public.online_testimony_ids(p_unverified_only boolean)",
       "public.reject_testimony_by_token(p_token text)",
       "public.testimony_for_verification(p_token text)",
       "public.verify_testimony_by_token(p_token text, p_edits jsonb)"
@@ -73,6 +71,7 @@
     "public.has_role(_role public.app_role, _user_id uuid)",
     "public.keep_one_super_admin()",
     "public.lieu_auditions(p_lieu text, p_filters jsonb, p_sort text)",
+    "public.online_testimony_ids(p_unverified_only boolean)",
     "public.place_counts(p_unit text, p_filters jsonb, p_depth integer, p_facts boolean, p_budget integer, p_empty boolean)",
     "public.place_counts_many(p_units text[], p_filters jsonb, p_depth integer, p_facts boolean, p_budget integer, p_empty boolean)",
     "public.place_facets()",
