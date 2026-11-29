@@ -582,6 +582,7 @@ export type Database = {
           p_locality_id?: string;
           p_location: string;
           p_month: string;
+          p_network_bucket_daily_max?: number;
           p_network_hourly_max?: number;
           p_network_key?: string;
           p_person_info: string;

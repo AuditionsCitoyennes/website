@@ -104,14 +104,16 @@ export interface ApproveRegistrationResult {
 /** submit_online_testimony's refusals: the message of its PT429 errors.
  *  `weekly_limit` is raised in the 'raise' quota mode only. The others count
  *  every accepted call, whether it stored a testimony or repeated an
- *  address's week; `bucket_limit`: the visitor's calls of the last 24 hours
- *  already went to as many town halls as allowed. */
+ *  address's week; `bucket_limit`: the calls of the last 24 hours of the
+ *  visitor, or of its network, already went to as many town halls as
+ *  allowed. */
 export type OnlineFormRefusal =
   "weekly_limit" | "visitor_limit" | "network_limit" | "site_limit" | "bucket_limit";
 
 /** What submit_online_testimony answers: a stored testimony, or, in the
  *  'report' quota mode, an address that already sent one this week (`notify`:
- *  the address has not been told yet for that testimony). A testimony stored
+ *  the address has not been told yet for that testimony; the call did the
+ *  work of a stored one and undid it, so both take as long). A testimony stored
  *  in 'report' mode is not emailed yet: the caller sets its
  *  verification_emailed_at once the provider accepted the email, and
  *  release_unsent_online_testimonies() removes those left without it. */
