@@ -196,12 +196,13 @@ jobs:
           exists=$(curl -s -o /dev/null -w '%{http_code}' -H @- \
             "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER/settings" \
             <<<"Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          # Staging is the top level of wrangler.jsonc: --env "" says so.
           if [ -z "$PR" ] || [ "$exists" = 404 ]; then
-            "$wrangler" deploy --secrets-file "$secrets" --message "$GITHUB_SHA"
+            "$wrangler" deploy --env "" --secrets-file "$secrets" --message "$GITHUB_SHA"
           fi
 
           if [ -n "$PR" ]; then
-            out=$("$wrangler" versions upload --preview-alias "pr-$PR" \
+            out=$("$wrangler" versions upload --env "" --preview-alias "pr-$PR" \
               --secrets-file "$secrets" --message "PR #$PR $GITHUB_SHA")
             echo "$out"
             url=$(grep -oE "https://pr-$PR-$WORKER\.[a-z0-9-]+\.workers\.dev" <<<"$out" | head -1)
