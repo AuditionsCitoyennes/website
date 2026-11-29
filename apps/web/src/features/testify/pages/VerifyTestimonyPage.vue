@@ -67,6 +67,14 @@ const masked = ref(false);
 /** « Supprimer mon témoignage » was pressed once on a validated testimony. */
 const confirmingDelete = ref(false);
 const privacyMail = mailto(PRIVACY_EMAIL, "Retrait de mon témoignage");
+/** The end of the deletion window is an instant: its day and its time. */
+const untilFmt = new Intl.DateTimeFormat("fr-FR", {
+  day: "numeric",
+  month: "long",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
 
 onMounted(async () => {
   if (!token) {
@@ -236,6 +244,11 @@ async function handleReject() {
           "Ce lien de vérification n'est plus valide ou le témoignage a déjà été traité."
         }}
       </p>
+      <p class="card-desc">
+        Pour faire retirer un témoignage publié, écrivez à
+        <a :href="privacyMail">{{ PRIVACY_EMAIL }}</a
+        >.
+      </p>
       <RouterLink to="/" class="ac-btn ac-btn--outline">Retour à l'accueil</RouterLink>
     </div>
 
@@ -249,7 +262,7 @@ async function handleReject() {
         Votre témoignage est publié. Vous pouvez encore le supprimer avec ce lien<template
           v-if="testimony.delete_until"
         >
-          jusqu'au {{ formatDateLong(testimony.delete_until) }}</template
+          jusqu'au {{ untilFmt.format(new Date(testimony.delete_until)) }}</template
         >.
       </p>
       <p v-if="confirmingDelete" class="card-desc">
@@ -471,7 +484,7 @@ async function handleReject() {
       <p v-if="!testimony.can_validate" class="notice">
         Le délai de 14 jours pour valider ce témoignage est dépassé. Vous pouvez encore le
         supprimer<template v-if="!testimony.audition?.audition_en_ligne"
-          >&nbsp;; sinon, il reste publié sans la mention «&nbsp;Vérifié&nbsp;»</template
+          >&nbsp;; sinon, il reste avec l'audition, sans la mention «&nbsp;Vérifié&nbsp;»</template
         >.
       </p>
 

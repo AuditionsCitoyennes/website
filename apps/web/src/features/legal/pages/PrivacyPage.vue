@@ -69,7 +69,7 @@ const captcha = captchaConfigured();
       <p>
         Votre adresse IP sert à limiter les abus (envois en masse, robots). Le site la garde en
         mémoire au plus 24 heures. Quand vous envoyez le formulaire «&nbsp;Témoigner&nbsp;», il
-        garde aussi dans sa base, 24 heures au plus, une empreinte de cette adresse calculée avec
+        garde aussi dans sa base, 48 heures au plus, une empreinte de cette adresse calculée avec
         une clé secrète, pour compter les envois&nbsp;; l'adresse elle-même n'y est pas enregistrée.
         <template v-if="captcha">
           Ce formulaire et ceux du compte passent par la vérification anti-robot de Cloudflare
