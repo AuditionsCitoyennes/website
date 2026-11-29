@@ -52,13 +52,15 @@ async function send(to: string, subject: string, html: string, text: string): Pr
 /**
  * Registration approved. With `passwordLink` (an account that signs in with a
  * password): the link that lets its owner choose the password, the one the
- * account had being replaced at approval. Without it (an account that signs
- * in with Google only): where to sign in.
+ * account had being replaced at approval, which ended its sessions. Without
+ * it: where to sign in, with Google when `withGoogle` (one of the account's
+ * sign-in providers).
  */
 export async function sendApprovalEmail(
   email: string,
   displayName: string,
   passwordLink: string | null,
+  withGoogle: boolean,
 ): Promise<void> {
   const name = greetingName(displayName) || email;
   const signIn = `${config.PUBLIC_APP_URL}/auth`;
@@ -84,8 +86,7 @@ export async function sendApprovalEmail(
     return;
   }
   const subject = "Votre compte est validé";
-  const intro =
-    "Votre inscription a été acceptée. Connectez-vous avec Google pour accéder à l'espace d'administration :";
+  const intro = `Votre inscription a été acceptée. Connectez-vous${withGoogle ? " avec Google" : ""} pour accéder à l'espace d'administration :`;
   await send(
     email,
     subject,
