@@ -1,19 +1,22 @@
 import type { FastifyBaseLogger } from "fastify";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { createHash, randomUUID } from "node:crypto";
+import { createHmac, hkdfSync, randomUUID } from "node:crypto";
 import {
   composeAnswers,
   onlineCommuneOf,
   sanitizeText,
   type Database,
   type Json,
+  type OnlineFormRefusal,
+  type OnlineSubmitResult,
   type OnlineTestimonyInput,
 } from "@ac/shared";
 import { config, emailMode, hasEmail, hasServiceRole, isDev, rateLimitFactor } from "../../config";
 import { logAudit } from "../../lib/audit";
-import { EmailRetryableError } from "../../lib/email/resend";
+import { sendOnlineNoticeEmail } from "../../lib/email/onlineNotice";
+import { EmailRejectedError, EmailRetryableError } from "../../lib/email/resend";
 import { sendOnlineVerificationEmail } from "../../lib/email/verification";
-import { allowGlobalHit } from "../../lib/rateLimit";
+import { clientKey, clientNetworkKey } from "../../lib/rateLimit";
 import { FR_GEO_RELEASE } from "../places/fr";
 import { upsertGeoUnits } from "../places/geoUnits";
 import { PlaceError, resolveTownHall, type OnlineTownHall } from "./townHall";
@@ -24,8 +27,16 @@ import { PlaceError, resolveTownHall, type OnlineTownHall } from "./townHall";
 // (created by the month's first testimony), and stays unpublished until the
 // link emailed to them is clicked (/verifier/:token, modules/verification).
 // One testimony per email per week. Everything that must not race — the
-// weekly quota, the month's audition — happens in one database call
-// (submit_online_testimony, service role only).
+// limits, the weekly rule, the month's audition — happens in one database
+// call (submit_online_testimony, service role only), which also counts the
+// form's limits: a restart of the API resets none of them.
+//
+// The answer never depends on the address typed: a first testimony and a
+// repeat within the week get the same 201 and the same body as soon as the
+// database answered. The emails leave after the answer (followUp): the
+// verification link for a stored testimony; for a repeat, one notice to the
+// address the first time, nothing after. A testimony whose email never left
+// is removed with its per-address row by releaseUnsent(), on a timer.
 //
 // Nothing public changes here — a pending testimony is not shown anywhere —
 // so the public caches are NOT invalidated: an anonymous form must not be a
@@ -80,12 +91,44 @@ function auditionTitle(monthName: string): string {
   return `Audition en ligne ${/^[aeiou]/.test(monthName) ? "d'" : "de "}${monthName}`;
 }
 
+/** The form's limits, as submit_online_testimony counts them (RATE_LIMITS
+ *  relaxed: a hundred times more). Every call it accepts counts, a repeat of
+ *  an address's week like a stored testimony; a refused one counts nothing.
+ *  No ceiling on new auditions for the whole site: on the 1st of a month,
+ *  every commune's first testimony makes one. */
+export const FORM_LIMITS = {
+  /** Calls per visitor (an IPv4 address, an IPv6 /64) in an hour. */
+  visitorHourly: 5 * rateLimitFactor,
+  /** Calls per IPv6 /48 in an hour. */
+  networkHourly: 20 * rateLimitFactor,
+  /** Calls of every visitor in 24 hours. */
+  siteDaily: 300 * rateLimitFactor,
+  /** Town halls one visitor's calls go to in 24 hours. */
+  visitorTownHallsDaily: 3 * rateLimitFactor,
+};
+
+/** A key of its own for each use, derived from the service role's key: the
+ *  fingerprints below mean nothing without it (and change with it). */
+function derivedKey(label: string): Buffer {
+  return Buffer.from(hkdfSync("sha256", config.SUPABASE_SERVICE_ROLE_KEY, "", label, 32));
+}
+
+let keys: { quota: Buffer; visitor: Buffer } | null = null;
+const keyed = (use: "quota" | "visitor", value: string): string => {
+  keys ??= {
+    quota: derivedKey("online-testimony-quota"),
+    visitor: derivedKey("online-form-visitor"),
+  };
+  return createHmac("sha256", keys[use]).update(value).digest("hex");
+};
+
 /**
- * What the weekly quota knows of an address: a hash of the mailbox it reaches
- * — lowercased, without "+tag" (name+1@, name+2@… are one mailbox), and for
- * Gmail without dots (j.doe@ and jdoe@ are one mailbox there).
+ * What the weekly quota knows of an address: a keyed fingerprint of the
+ * mailbox it reaches — lowercased, without "+tag" (name+1@, name+2@… are one
+ * mailbox), and for Gmail without dots (j.doe@ and jdoe@ are one mailbox
+ * there).
  */
-function emailHash(email: string): string {
+export function emailFingerprint(email: string): string {
   const at = email.lastIndexOf("@");
   let local = email.slice(0, at).trim().toLowerCase();
   let domain = email
@@ -98,7 +141,17 @@ function emailHash(email: string): string {
     local = local.replace(/\./g, "");
     domain = "gmail.com";
   }
-  return createHash("sha256").update(`${local}@${domain}`).digest("hex");
+  return keyed("quota", `${local}@${domain}`);
+}
+
+/** Who the limits count: the visitor's key (lib/rateLimit), and for IPv6 its
+ *  /48 too, as keyed fingerprints (no address is stored). */
+export function visitorKeys(ip: string): { visitor: string; network: string | null } {
+  const network = clientNetworkKey(ip);
+  return {
+    visitor: keyed("visitor", clientKey(ip)),
+    network: network === null ? null : keyed("visitor", network),
+  };
 }
 
 /**
@@ -146,27 +199,95 @@ async function bucketPlace(
 }
 
 export type SubmitResult =
-  | { kind: "ok"; townHall: string; title: string; devVerificationUrl?: string }
+  /** Taken — stored, or a repeat of the address's week: answered alike, with
+   *  this. `followUp` sends what the address is owed, after the answer. */
+  | {
+      kind: "accepted";
+      townHall: string;
+      title: string;
+      devVerificationUrl?: string;
+      followUp: () => Promise<void>;
+    }
   /** A robot: dropped, but answered as if it had worked. */
   | { kind: "robot" }
   /** The commune could not be resolved (400) or its API is down (503). */
   | { kind: "placeRejected"; status: 400 | 503; message: string }
-  /** The site-wide ceiling for the day is spent. */
-  | { kind: "saturated" }
-  /** This address already testified these 7 days. */
-  | { kind: "weeklyQuota" }
+  /** A limit of the visitor, of its network, or of the town halls it wrote to. */
+  | { kind: "limited"; retryAfterSeconds: number | null }
+  /** The site's limit for the day is reached. */
+  | { kind: "saturated"; retryAfterSeconds: number | null }
   /** The database call failed for another reason. */
-  | { kind: "notSaved" }
-  /** The email was refused for good; `rolledBack` says whether the testimony and its quota row went. */
-  | { kind: "emailFailed"; rolledBack: boolean }
-  /** The email service did not answer, twice: the testimony stays, the visitor may try again after `retryAfterSeconds`. */
-  | { kind: "emailRetryable"; retryAfterSeconds: number };
+  | { kind: "notSaved" };
 
-/** A visitor's testimony, from a well-formed form, past the per-visitor limit. */
+/** How the emails leave: the senders, and the wait between two tries. */
+export interface Delivery {
+  verification: typeof sendOnlineVerificationEmail;
+  notice: typeof sendOnlineNoticeEmail;
+  wait: (ms: number) => Promise<void>;
+}
+
+const delivery: Delivery = {
+  verification: sendOnlineVerificationEmail,
+  notice: sendOnlineNoticeEmail,
+  // Not holding the process open when it stops: what was left unsent is
+  // released after its 30 minutes, by the next process if need be.
+  wait: (ms) => new Promise((done) => setTimeout(done, ms).unref()),
+};
+
+/** An email is tried this many times, this long apart (same Idempotency-Key). */
+export const EMAIL_TRIES = 3;
+export const EMAIL_RETRY_MS = 60_000;
+
+/** How long a testimony whose email never left is kept, and how often they are looked for. */
+const UNSENT_KEPT = "30 minutes";
+export const RELEASE_EVERY_MS = 5 * 60 * 1000;
+
+type Delivered = "sent" | "refused" | "unsent";
+
+/** One email, tried while the provider may still take it. */
+async function deliver(
+  log: FastifyBaseLogger,
+  what: string,
+  send: () => Promise<void>,
+  wait: Delivery["wait"],
+): Promise<Delivered> {
+  for (let i = 0; i < EMAIL_TRIES; i++) {
+    if (i > 0) await wait(EMAIL_RETRY_MS);
+    try {
+      await send();
+      return "sent";
+    } catch (e) {
+      if (e instanceof EmailRejectedError) {
+        log.error({ err: e }, `online testimony: ${what} email refused`);
+        return "refused";
+      }
+      if (!(e instanceof EmailRetryableError)) {
+        log.error({ err: e }, `online testimony: ${what} email not sent`);
+        return "unsent";
+      }
+      log.warn({ err: e, try: i + 1 }, `online testimony: ${what} email not sent yet`);
+    }
+  }
+  return "unsent";
+}
+
+/** Seconds until the time a refusal names (its window frees a place), within a day. */
+function secondsUntil(at: string | undefined): number | null {
+  const ms = Date.parse(at ?? "");
+  if (!Number.isFinite(ms)) return null;
+  return Math.min(86_400, Math.max(1, Math.ceil((ms - Date.now()) / 1000)));
+}
+
+/**
+ * A visitor's testimony, from a well-formed form, past the in-memory first
+ * line. `ip` is the visitor's address (lib/visitor).
+ */
 export async function submitOnlineTestimony(
   client: Client,
   log: FastifyBaseLogger,
   input: OnlineTestimonyInput,
+  ip: string,
+  send: Delivery = delivery,
 ): Promise<SubmitResult> {
   // A robot: the field no person sees is filled in, or the form was sent
   // faster than anyone could write. Answered as if it had worked.
@@ -189,16 +310,13 @@ export async function submitOnlineTestimony(
     throw e;
   }
 
-  // And a ceiling for the whole site, spent only by well-formed submissions
-  // about to send an email — not by junk anyone can fire at it.
-  if (!allowGlobalHit(300 * rateLimitFactor, 24 * HOUR)) return { kind: "saturated" };
-
   const month = currentMonth();
   const title = auditionTitle(month.name);
   const token = randomUUID();
   const place = await bucketPlace(townHall, log);
-  const args = {
-    p_email_hash: emailHash(input.email),
+  const who = visitorKeys(ip);
+  const { data, error } = await client.rpc("submit_online_testimony", {
+    p_email_hash: emailFingerprint(input.email),
     p_person_name: sanitizeText(input.person_name) || "Anonyme",
     // The function takes NULL for no info; the generated type does not say so.
     p_person_info: (input.person_info ? sanitizeText(input.person_info) : null) as string,
@@ -211,86 +329,144 @@ export async function submitOnlineTestimony(
     p_title: title,
     p_audition_content: `Témoignages déposés en ligne sur le site en ${month.name} ${month.year}, rattachés à la ${townHall.location}.`,
     p_token: token,
-  };
-  let { data, error } = await client.rpc("submit_online_testimony", { ...args, ...place });
-  if (error?.code === "PGRST202" && Object.keys(place).length > 0) {
-    // A database whose function does not take the place yet (deploy order):
-    // the testimony is filed all the same, its bucket stale for the job.
-    log.warn({ err: error }, "online testimony: no place arguments in this database, bucket stale");
-    ({ data, error } = await client.rpc("submit_online_testimony", args));
-  }
+    ...place,
+    // A repeat of the address's week is reported, not refused: the answer
+    // stays the same whatever the address.
+    p_quota_mode: "report",
+    p_visitor_key: who.visitor,
+    ...(who.network === null ? {} : { p_network_key: who.network }),
+    p_visitor_hourly_max: FORM_LIMITS.visitorHourly,
+    p_network_hourly_max: FORM_LIMITS.networkHourly,
+    p_site_daily_max: FORM_LIMITS.siteDaily,
+    p_visitor_bucket_daily_max: FORM_LIMITS.visitorTownHallsDaily,
+  });
   if (error) {
-    // No date: when an address last testified would tie it to its
-    // published (anonymous) testimony, for anyone who types it in.
-    if (error.code === "PT429") return { kind: "weeklyQuota" };
+    // PT429: one of the limits, none of which looks at the address.
+    if (error.code === "PT429") {
+      const retryAfterSeconds = secondsUntil(error.details);
+      return (error.message as OnlineFormRefusal) === "site_limit"
+        ? { kind: "saturated", retryAfterSeconds }
+        : { kind: "limited", retryAfterSeconds };
+    }
     log.error({ err: error }, "submit_online_testimony failed");
     return { kind: "notSaved" };
   }
-  const result = data as { testimony_id: string; audition_id: string; audition_created: boolean };
+  const result = data as OnlineSubmitResult;
+  const answer = { kind: "accepted" as const, townHall: townHall.location, title };
 
+  if (result.duplicate) {
+    // The address is told once, by email; the visitor's page is not.
+    const notice = `online-notice-${randomUUID()}`;
+    return {
+      ...answer,
+      followUp: async () => {
+        if (!result.notify) return;
+        await deliver(log, "notice", () => send.notice(input.email, notice), send.wait);
+      },
+    };
+  }
+
+  const stored: Stored = { ...result, title, townHall: townHall.location };
   // Development without an email key: no email; the link the email would
   // have carried goes back to the page (and to the log) instead.
   if (devLink) {
     const devVerificationUrl = `${config.PUBLIC_APP_URL}/verifier/${token}`;
     log.warn({ devVerificationUrl }, "online testimony: dev mode, email NOT sent");
-    return { kind: "ok", townHall: townHall.location, title, devVerificationUrl };
+    return { ...answer, devVerificationUrl, followUp: () => emailed(client, log, stored) };
   }
-
-  try {
-    await sendOnlineVerificationEmail(input.email, token, townHall.location, title);
-  } catch (e) {
-    if (e instanceof EmailRetryableError) {
-      // Resend may well have accepted the email (a timeout past its answer):
-      // the testimony stays, its link may be in the inbox. Only its quota
-      // row goes, so that the visitor, told to try again in a moment, is not
-      // refused for a week by the weekly quota — one more pending testimony
-      // at worst, never a dead link.
-      log.error({ err: e }, "online testimony: verification email not sent, retryable");
-      const quota = await client
-        .from("online_testimony_submissions")
-        .delete()
-        .eq("testimony_id", result.testimony_id);
-      if (quota.error) {
-        log.error(
-          { quota: quota.error, testimonyId: result.testimony_id },
-          "online testimony: quota row not freed after a retryable email failure",
-        );
-      }
-      return { kind: "emailRetryable", retryAfterSeconds: e.retryAfterSeconds ?? 60 };
-    }
-    // Refused for good — the address, most likely. Without its link the
-    // testimony could never be published: it goes, and so does its quota row
-    // (an address mistyped must not be locked out for a week). The month's
-    // audition goes with it if nobody else has joined it meanwhile (the
-    // database never leaves an audition empty).
-    log.error({ err: e }, "online testimony: verification email refused");
-    const quota = await client
-      .from("online_testimony_submissions")
-      .delete()
-      .eq("testimony_id", result.testimony_id);
-    const row = await client.from("testimonies").delete().eq("id", result.testimony_id);
-    if (quota.error || row.error) {
-      log.error(
-        { quota: quota.error, row: row.error, testimonyId: result.testimony_id },
-        "online testimony: rollback after a failed email incomplete",
+  return {
+    ...answer,
+    followUp: async () => {
+      const sent = await deliver(
+        log,
+        "verification",
+        () => send.verification(input.email, token, townHall.location, title),
+        send.wait,
       );
-      return { kind: "emailFailed", rolledBack: false };
-    }
-    return { kind: "emailFailed", rolledBack: true };
-  }
+      if (sent === "sent") return emailed(client, log, stored);
+      if (sent === "refused") return rollBack(client, log, result.testimony_id);
+      log.error(
+        { testimonyId: result.testimony_id },
+        `online testimony: verification email never left, released after ${UNSENT_KEPT}`,
+      );
+    },
+  };
+}
 
+/** A stored testimony, as the journal names it. */
+type Stored = Extract<OnlineSubmitResult, { duplicate: false }> & {
+  title: string;
+  townHall: string;
+};
+
+/** The provider took the verification email: the testimony is kept, and logged. */
+async function emailed(client: Client, log: FastifyBaseLogger, stored: Stored): Promise<void> {
+  const { data, error } = await client
+    .from("testimonies")
+    .update({ verification_emailed_at: new Date().toISOString() })
+    .eq("id", stored.testimony_id)
+    .is("verification_emailed_at", null)
+    .select("id");
+  if (error) {
+    log.error(
+      { err: error, testimonyId: stored.testimony_id },
+      "online testimony: email not recorded",
+    );
+    return;
+  }
+  if (data.length === 0) {
+    log.warn(
+      { testimonyId: stored.testimony_id },
+      "online testimony released before its email left",
+    );
+    return;
+  }
   await logAudit(client, log, {
     actorId: null,
     action: "testimony_submitted",
     targetType: "testimony",
-    targetId: result.testimony_id,
+    targetId: stored.testimony_id,
     metadata: {
-      audition_id: result.audition_id,
-      audition_title: title,
-      town_hall: townHall.location,
-      audition_created: result.audition_created,
+      audition_id: stored.audition_id,
+      audition_title: stored.title,
+      town_hall: stored.townHall,
+      audition_created: stored.audition_created,
     },
   });
+}
 
-  return { kind: "ok", townHall: townHall.location, title };
+/**
+ * Refused for good — the address, most likely. Without its link the testimony
+ * could never be published: it goes, and so does its per-address row (an
+ * address mistyped must not be locked out for a week). The month's audition
+ * goes with it if nobody else has joined it meanwhile (the database never
+ * leaves an audition empty).
+ */
+async function rollBack(
+  client: Client,
+  log: FastifyBaseLogger,
+  testimonyId: string,
+): Promise<void> {
+  const quota = await client
+    .from("online_testimony_submissions")
+    .delete()
+    .eq("testimony_id", testimonyId);
+  const row = await client.from("testimonies").delete().eq("id", testimonyId);
+  if (quota.error || row.error) {
+    log.error(
+      { quota: quota.error, row: row.error, testimonyId },
+      `online testimony: removal after a refused email incomplete, released after ${UNSENT_KEPT}`,
+    );
+  }
+}
+
+/** The testimonies whose verification email never left, once their time is
+ *  up, go with their per-address rows: the address may send again. */
+export async function releaseUnsent(client: Client, log: FastifyBaseLogger): Promise<void> {
+  const { data, error } = await client.rpc("release_unsent_online_testimonies", {
+    p_min_age: UNSENT_KEPT,
+  });
+  if (error) log.error({ err: error }, "online testimonies: unsent ones not released");
+  else if (data > 0)
+    log.info({ released: data }, "online testimonies released: their email never left");
 }
