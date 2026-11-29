@@ -111,14 +111,19 @@ db.rpcs.submit_online_testimony = (args) => {
 db.rpcs.insert_audit_log = () => null;
 db.tables.testimonies = [];
 
-// The admin behind the form's requests.
+// The admin behind the form's requests, and a super admin (online auditions are theirs).
 const ADMIN = "00000000-0000-4000-8000-0000000000bb";
-db.users = { [ADMIN]: { email: "admin@example.test" } };
-db.tables.user_roles = [{ user_id: ADMIN, role: "admin" }];
+const SUPER = "00000000-0000-4000-8000-0000000000aa";
+db.users = { [ADMIN]: { email: "admin@example.test" }, [SUPER]: { email: "root@example.test" } };
+db.tables.user_roles = [
+  { user_id: ADMIN, role: "admin" },
+  { user_id: SUPER, role: "super_admin" },
+];
 
 let app: FastifyInstance;
 let auditions: typeof import("../auditions/service");
-let publicClient: typeof import("../../lib/supabase").publicClient;
+// The service functions are called with the client the routes give them.
+let adminClient: typeof import("../../lib/supabase").adminClient;
 const log = {
   warn: () => {},
   error: () => {},
@@ -128,7 +133,7 @@ const log = {
 before(async () => {
   const { buildServer } = await import("../../server");
   auditions = await import("../auditions/service");
-  ({ publicClient } = await import("../../lib/supabase"));
+  ({ adminClient } = await import("../../lib/supabase"));
   app = buildServer();
   await app.ready();
 });
@@ -270,8 +275,8 @@ const input = (location: string, extra: Row = {}) =>
 const asAdmin = { authorization: `Bearer ${fakeToken(ADMIN)}` };
 const post = (payload: object) =>
   app.inject({ method: "POST", url: "/api/auditions", payload, headers: asAdmin });
-const patch = (id: unknown, payload: object) =>
-  app.inject({ method: "PATCH", url: `/api/auditions/${id}`, payload, headers: asAdmin });
+const patch = (id: unknown, payload: object, headers = asAdmin) =>
+  app.inject({ method: "PATCH", url: `/api/auditions/${id}`, payload, headers });
 const body = (location: string, extra: object = {}) => ({
   title: "Audition",
   date: "2026-05-01",
@@ -415,6 +420,7 @@ test("an old row's save that keeps its text is accepted, and placed again from i
       lng: 4.64,
       place_precision: "departement",
       placed_location: "place du marché, bron",
+      created_by: ADMIN,
     },
   ]);
   const res = await patch(old.id, { title: "Renamed", location: "place du marché, bron" });
@@ -442,7 +448,11 @@ test("an online audition's edit without a pick is as today", async () => {
       place: { insee: "69029", lat: 45.7389, lng: 4.9132 },
     },
   ]);
-  const res = await patch(bucket.id, { title: "T", location: "Ailleurs" });
+  const res = await patch(
+    bucket.id,
+    { title: "T", location: "Ailleurs" },
+    { authorization: `Bearer ${fakeToken(SUPER)}` },
+  );
   assert.equal(res.statusCode, 200, res.body);
   assert.equal(bucket.title, "T");
   assert.equal(bucket.location, "Mairie de Bron (69)");
@@ -451,7 +461,7 @@ test("an online audition's edit without a pick is as today", async () => {
 test("an admin creation with a BAN pick is stored at the pick, no geocoder call", async () => {
   const place = { kind: "ban", citycode: "69266", lat: 45.7712, lng: 4.8902, type: "housenumber" };
   const r = await auditions.createAudition(
-    publicClient,
+    adminClient,
     log,
     "u1",
     input("12 Rue Paul Verlaine, Villeurbanne", { place }),
@@ -478,7 +488,7 @@ test("a geocoder slower than 3 s: the audition is stored stale, for the job", as
   };
   try {
     const started = Date.now();
-    const r = await auditions.createAudition(publicClient, log, "u1", input("Lent"));
+    const r = await auditions.createAudition(adminClient, log, "u1", input("Lent"));
     assert.equal(r.kind, "ok");
     assert.ok(Date.now() - started < 3800, "not held past the budget");
     const row = db.tables.auditions[0];
@@ -490,7 +500,7 @@ test("a geocoder slower than 3 s: the audition is stored stale, for the job", as
 });
 
 test("an admin edit re-places on a move, a pick or a stale row — and only then", async () => {
-  await auditions.createAudition(publicClient, log, "u1", input("Villeurbanne"));
+  await auditions.createAudition(adminClient, log, "u1", input("Villeurbanne"));
   const row = db.tables.auditions[0];
   const id = String(row.id);
   assert.equal(row.place_unit, "fr:com:69266");
@@ -498,7 +508,7 @@ test("an admin edit re-places on a move, a pick or a stale row — and only then
   // Same location, placed: no placement work.
   ban.calls = [];
   const geoCalls = geo.calls.length;
-  await auditions.updateAudition(publicClient, log, "u1", id, {
+  await auditions.updateAudition(adminClient, log, "u1", id, {
     title: "Renamed",
     location: "Villeurbanne",
   });
@@ -508,7 +518,7 @@ test("an admin edit re-places on a move, a pick or a stale row — and only then
 
   // Moved without a pick: refused, the row as it was.
   const was = structuredClone(row);
-  const refused = await auditions.updateAudition(publicClient, log, "u1", id, {
+  const refused = await auditions.updateAudition(adminClient, log, "u1", id, {
     location: "bron",
   });
   assert.deepEqual(refused, { kind: "needsAddress" });
@@ -522,7 +532,7 @@ test("an admin edit re-places on a move, a pick or a stale row — and only then
     lng: 4.77,
     type: "street",
   } as const;
-  await auditions.updateAudition(publicClient, log, "u1", id, {
+  await auditions.updateAudition(adminClient, log, "u1", id, {
     location: "Rue Jean Jaurès, Givors",
     place: givors,
   });
@@ -535,7 +545,7 @@ test("an admin edit re-places on a move, a pick or a stale row — and only then
 
   // A pick: placed at the pick.
   const place = { kind: "ban", citycode: "69266", lat: 45.769, lng: 4.88, type: "street" } as const;
-  await auditions.updateAudition(publicClient, log, "u1", id, {
+  await auditions.updateAudition(adminClient, log, "u1", id, {
     location: "Rue Racine, Villeurbanne",
     place,
   });
@@ -543,7 +553,7 @@ test("an admin edit re-places on a move, a pick or a stale row — and only then
   assert.equal(row.lieu_key, "Rue Racine, Villeurbanne");
   assert.equal(row.place_unit, "fr:com:69266");
   // The same text picked again elsewhere in the commune: the new pick.
-  await auditions.updateAudition(publicClient, log, "u1", id, {
+  await auditions.updateAudition(adminClient, log, "u1", id, {
     location: "Rue Racine, Villeurbanne",
     place: { ...place, lat: 45.7695, lng: 4.8805 },
   });
@@ -553,7 +563,7 @@ test("an admin edit re-places on a move, a pick or a stale row — and only then
   // location (the form sends every field), places it.
   row.location = "Villeurbanne";
   row.place_stale = true;
-  await auditions.updateAudition(publicClient, log, "u1", id, {
+  await auditions.updateAudition(adminClient, log, "u1", id, {
     title: "Again",
     location: "Villeurbanne",
   });
@@ -564,7 +574,7 @@ test("an admin edit re-places on a move, a pick or a stale row — and only then
 test("an edit that sends no location leaves a placed audition's place alone", async () => {
   const place = { kind: "ban", citycode: "69266", lat: 45.769, lng: 4.88, type: "street" } as const;
   await auditions.createAudition(
-    publicClient,
+    adminClient,
     log,
     "u1",
     input("Rue Racine, Villeurbanne", { place }),
@@ -572,7 +582,7 @@ test("an edit that sends no location leaves a placed audition's place alone", as
   const row = db.tables.auditions[0];
   db.requests = [];
   ban.calls = [];
-  await auditions.updateAudition(publicClient, log, "u1", String(row.id), { title: "Renamed" });
+  await auditions.updateAudition(adminClient, log, "u1", String(row.id), { title: "Renamed" });
   assert.equal(row.title, "Renamed");
   assert.deepEqual([row.lat, row.lng], [45.769, 4.88], "still at its pick");
   const auditionCalls = db.requests.filter((r) => r.url.pathname.endsWith("/auditions"));
@@ -606,7 +616,7 @@ test("an edit of a lieu placed abroad, without a new pick, keeps its place; only
       placed_location: "Berlin",
     },
   ]);
-  await auditions.updateAudition(publicClient, log, "u1", String(berlin.id), {
+  await auditions.updateAudition(adminClient, log, "u1", String(berlin.id), {
     location: "berlin mitte",
   });
   assert.equal(berlin.location, "Berlin Mitte");
@@ -624,7 +634,7 @@ test("a place the table refuses: the audition is stored all the same, stale", as
       db.tables.geo_units = [];
     }
   };
-  const created = await auditions.createAudition(publicClient, log, "u1", input("Villeurbanne"));
+  const created = await auditions.createAudition(adminClient, log, "u1", input("Villeurbanne"));
   assert.equal(created.kind, "ok");
   const row = db.tables.auditions[0];
   assert.equal(row.place_stale, true);
@@ -632,7 +642,7 @@ test("a place the table refuses: the audition is stored all the same, stale", as
 
   const { forgetGeoUnits } = await import("./geoUnits");
   forgetGeoUnits();
-  const updated = await auditions.updateAudition(publicClient, log, "u1", String(row.id), {
+  const updated = await auditions.updateAudition(adminClient, log, "u1", String(row.id), {
     title: "Renamed",
     location: "Rue Jean Jaurès, Givors",
     place: { kind: "ban", citycode: "69091", lat: 45.591, lng: 4.77, type: "street" },
@@ -654,7 +664,7 @@ test("a database without the place columns yet: the audition is stored, stale", 
           message: "Could not find the 'lat' column of 'auditions' in the schema cache",
         }
       : null;
-  const r = await auditions.createAudition(publicClient, log, "u1", input("Villeurbanne"));
+  const r = await auditions.createAudition(adminClient, log, "u1", input("Villeurbanne"));
   assert.equal(r.kind, "ok");
   assert.equal(db.tables.auditions[0].place_stale, true);
 });
@@ -671,7 +681,7 @@ test("any other refusal is the write's own: not blamed on the place, not tried a
             'insert or update on table "auditions" violates foreign key constraint "auditions_created_by_fkey"',
         }
       : null;
-  const r = await auditions.createAudition(publicClient, watching, "nobody", input("Villeurbanne"));
+  const r = await auditions.createAudition(adminClient, watching, "nobody", input("Villeurbanne"));
   assert.equal(r.kind, "dbError");
   const inserts = db.requests.filter(
     (q) => q.method === "POST" && q.url.pathname.endsWith("/auditions"),
@@ -694,7 +704,7 @@ test("an online audition's edit never moves it", async () => {
     },
   ]);
   const place = { kind: "ban", citycode: "69266", lat: 45.77, lng: 4.88, type: "street" } as const;
-  await auditions.updateAudition(publicClient, log, "u1", String(bucket.id), {
+  await auditions.updateAudition(adminClient, log, "u1", String(bucket.id), {
     location: "Ailleurs",
     place,
   });

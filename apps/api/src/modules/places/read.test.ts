@@ -1383,8 +1383,11 @@ test("/api/testimonies: 503 past 10,000, counted with the service role, once per
 test("/api/testimonies heavier than the legacy family keeps: 503, pulled once, not per request", async () => {
   // Under the count's threshold, over the 16 MB an entry may weigh.
   const text = "x".repeat(900_000);
+  const [audition] = published(1);
+  db.tables.auditions = [audition];
   db.tables.testimonies = Array.from({ length: 20 }, (_, i) => ({
     id: `00000000-0000-4000-8000-${String(200000000000 + i)}`,
+    audition_id: audition.id,
     person_name: "A",
     content: text,
     verification_status: "verified",
@@ -1408,6 +1411,7 @@ test("/api/testimonies heavier than the legacy family keeps: 503, pulled once, n
     assert.ok(legacyCache.stats().oversize >= 1);
   } finally {
     db.tables.testimonies = [];
+    db.tables.auditions = [];
   }
 });
 
