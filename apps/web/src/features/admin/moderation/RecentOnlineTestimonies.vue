@@ -13,6 +13,7 @@ const emit = defineEmits<{
 const { toast } = useToast();
 const {
   testimonies,
+  visible,
   loading,
   failed,
   selected,
@@ -20,6 +21,7 @@ const {
   refresh,
   toggle,
   toggleAll,
+  showRest,
   deleteSelected,
 } = useRecentOnline();
 const deleting = ref(false);
@@ -57,7 +59,9 @@ async function handleDelete() {
 
 <template>
   <section class="admin-card">
-    <h2 class="admin-card-title">Témoignages en ligne récents</h2>
+    <h2 class="admin-card-title">
+      Témoignages en ligne récents{{ testimonies.length > 0 ? ` (${testimonies.length})` : "" }}
+    </h2>
     <p class="admin-card-desc">
       Envoyés depuis le formulaire et validés par leur auteur ces 14 derniers jours
     </p>
@@ -88,7 +92,7 @@ async function handleDelete() {
         </button>
       </div>
       <ul class="list">
-        <li v-for="t in testimonies" :key="t.id" class="row">
+        <li v-for="t in visible" :key="t.id" class="row">
           <label class="pick">
             <input
               type="checkbox"
@@ -107,6 +111,18 @@ async function handleDelete() {
           </div>
         </li>
       </ul>
+      <button
+        v-if="visible.length < testimonies.length"
+        type="button"
+        class="ac-btn ac-btn--outline ac-btn--sm more"
+        @click="showRest"
+      >
+        {{
+          testimonies.length - visible.length > 1
+            ? `Voir les ${testimonies.length - visible.length} autres`
+            : "Voir l'autre"
+        }}
+      </button>
     </template>
     <p v-else class="empty">Aucun témoignage en ligne validé ces 14 derniers jours</p>
   </section>
@@ -188,6 +204,10 @@ async function handleDelete() {
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.more {
+  margin-top: 0.75rem;
 }
 
 .empty {
