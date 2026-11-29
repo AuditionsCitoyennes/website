@@ -45,11 +45,14 @@ const analysesOn = !!__ANALYSES__;
       <ul>
         <li>
           <strong>En ligne</strong>&nbsp;: le témoignage est publié une fois validé par le lien reçu
-          par email. Son auteur peut le modifier ou le supprimer avec ce même lien.
+          par email. Avec ce même lien, son auteur peut le corriger avant de le valider, et le
+          supprimer avant sa validation ou pendant les 14 jours qui la suivent.
         </li>
         <li>
           <strong>Lors d'une audition publique</strong>&nbsp;: un volontaire note les réponses, avec
-          l'accord de la personne, et les publie avec l'audition.
+          l'accord de la personne, et les publie avec l'audition. Si elle lui laisse son email, elle
+          reçoit un lien pour relire son témoignage et le valider (il porte alors la mention
+          «&nbsp;Vérifié&nbsp;»), ou le supprimer&nbsp;; sans réponse de sa part, il reste publié.
         </li>
         <li>
           Les témoignages sont publiés tels quels. Les administrateurs peuvent les relire, les
@@ -98,7 +101,8 @@ const analysesOn = !!__ANALYSES__;
         </li>
         <li>
           lui dire qu'elle peut le faire retirer à tout moment, et comment&nbsp;: le lien reçu par
-          email si elle en laisse un, sinon {{ PRIVACY_EMAIL }}&nbsp;;
+          email si elle en laisse un (avant sa validation, puis pendant 14 jours), sinon
+          {{ PRIVACY_EMAIL }}&nbsp;;
         </li>
         <li>
           ne recueillir le témoignage d'un enfant de moins de 15 ans qu'avec l'accord d'un

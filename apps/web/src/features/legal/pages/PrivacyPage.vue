@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import { captchaConfigured } from "@/shared/captcha/turnstile";
 import { PRIVACY_EMAIL, PUBLISHER, mailto } from "@/shared/contact";
 import { ROUTE } from "@/shared/routes";
 import LegalLayout from "../LegalLayout.vue";
 import { RECIPIENTS, RETENTION, TRACKERS } from "../content";
 
 const privacyMail = mailto(PRIVACY_EMAIL, "Mes données personnelles");
+/** A build with the captcha: the page names the service behind it. */
+const captcha = captchaConfigured();
 </script>
 
 <template>
@@ -46,8 +49,10 @@ const privacyMail = mailto(PRIVACY_EMAIL, "Mes données personnelles");
         Un volontaire note votre nom ou pseudonyme, quelques mots sur vous si vous le souhaitez, et
         vos réponses. C'est à lui que vous donnez votre accord pour que votre témoignage soit
         publié&nbsp;; en l'ajoutant au site, il certifie que vous l'avez donné, et nous gardons qui
-        l'a certifié et quand. Si vous lui laissez votre email, vous recevez un lien pour relire,
-        modifier, valider ou supprimer votre témoignage. Base légale&nbsp;: votre consentement.
+        l'a certifié et quand (si le compte de ce volontaire est supprimé, la date reste). Le
+        témoignage est publié avec l'audition. Si vous lui laissez votre email, vous recevez un lien
+        pour le relire, le corriger et le valider, ou le supprimer. Base légale&nbsp;: votre
+        consentement.
       </p>
 
       <h3>Si vous créez un compte de volontaire</h3>
@@ -63,9 +68,15 @@ const privacyMail = mailto(PRIVACY_EMAIL, "Mes données personnelles");
       <h3>Quand vous visitez le site</h3>
       <p>
         Votre adresse IP sert à limiter les abus (envois en masse, robots). Le site la garde en
-        mémoire au plus 24 heures et ne l'enregistre pas dans sa base. Base légale&nbsp;: notre
-        intérêt légitime à protéger le site. Il n'y a ni publicité, ni mesure d'audience, ni bouton
-        de réseau social.
+        mémoire au plus 24 heures. Quand vous envoyez le formulaire «&nbsp;Témoigner&nbsp;», il
+        garde aussi dans sa base, 24 heures au plus, une empreinte de cette adresse calculée avec
+        une clé secrète, pour compter les envois&nbsp;; l'adresse elle-même n'y est pas enregistrée.
+        <template v-if="captcha">
+          Ce formulaire et ceux du compte passent par la vérification anti-robot de Cloudflare
+          (Turnstile), qui reçoit votre adresse IP et des informations sur votre navigateur.
+        </template>
+        Base légale&nbsp;: notre intérêt légitime à protéger le site. Il n'y a ni publicité, ni
+        mesure d'audience, ni bouton de réseau social.
       </p>
     </section>
 
@@ -188,8 +199,9 @@ const privacyMail = mailto(PRIVACY_EMAIL, "Mes données personnelles");
       </p>
       <ul>
         <li>
-          <strong>Votre témoignage</strong>&nbsp;: le lien reçu par email permet de le modifier ou
-          de le supprimer pendant 14 jours. Ensuite, ou sans email, écrivez à
+          <strong>Votre témoignage</strong>&nbsp;: le lien reçu par email permet de le corriger
+          avant de le valider, et de le supprimer à tout moment avant sa validation, puis pendant 14
+          jours après. Ensuite, ou sans email, écrivez à
           <a :href="privacyMail">{{ PRIVACY_EMAIL }}</a> en indiquant le témoignage concerné.
         </li>
         <li>

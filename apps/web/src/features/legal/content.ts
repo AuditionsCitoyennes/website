@@ -3,7 +3,7 @@
 // describes what the site and its providers do now.
 
 /** The day the pages last changed, as they print it. */
-export const UPDATED = "3 novembre 2026";
+export const UPDATED = "29 novembre 2026";
 
 /** Where the site lives (LCEN art. 1-1 II: a non-professional publisher names
  *  the hosts and their address). */
@@ -83,13 +83,16 @@ export const RECIPIENTS = [
   },
 ] as const;
 
-/** How long each kind of data is kept. The 15 days and 8 days are purged
- *  when the next testimony is sent, and the one-year logs are not trimmed
- *  yet: a scheduled purge job is to make all three hold on their own. */
+/** How long each kind of data is kept: the periods public.purge_expired()
+ *  enforces, the online form's among them. */
 export const RETENTION = [
   {
     what: "Témoignage envoyé en ligne et pas encore validé",
-    how: "Supprimé s'il n'est pas validé dans les 15 jours",
+    how: "Supprimé s'il n'est pas validé dans les 15 jours qui suivent l'envoi de son lien, ou au bout de 30 minutes si l'email de validation n'a pas pu partir",
+  },
+  {
+    what: "Lien de validation reçu par email",
+    how: "Valider\u00a0: 14 jours après son envoi. Supprimer\u00a0: à tout moment avant la validation, puis 14 jours après\u00a0; le lien est effacé le lendemain",
   },
   {
     what: "Empreinte de l'email (pour la limite d'un témoignage par semaine)",
@@ -105,7 +108,7 @@ export const RETENTION = [
   },
   {
     what: "Compte de volontaire",
-    how: "Jusqu'à sa suppression, depuis l'espace admin ou sur demande\u00a0; une inscription refusée est supprimée aussitôt",
+    how: "Jusqu'à sa suppression, depuis l'espace admin ou sur demande\u00a0; une inscription refusée est supprimée aussitôt, une inscription jamais confirmée au bout de 48 heures",
   },
   {
     what: "Journal d'administration (inscriptions acceptées ou refusées, comptes supprimés, avec l'email) et journal des connexions des volontaires (avec l'adresse IP)",
@@ -113,7 +116,11 @@ export const RETENTION = [
   },
   {
     what: "Adresse IP des visiteurs",
-    how: "Gardée en mémoire seulement, au plus 24 heures, pour limiter les abus",
+    how: "Gardée en mémoire, au plus 24 heures, pour limiter les abus",
+  },
+  {
+    what: "Empreinte de l'adresse IP (formulaire «\u00a0Témoigner\u00a0»)",
+    how: "24 heures au plus, pour limiter les envois\u00a0; l'adresse elle-même n'est pas gardée",
   },
   {
     what: "Sauvegardes de la base",
@@ -129,6 +136,20 @@ export const TRACKERS = [
     kind: "Stockage local",
     purpose: "Rester connecté. Volontaires et administrateurs seulement",
     until: "La déconnexion",
+  },
+  {
+    name: "ac-last-testimony",
+    kind: "Stockage local",
+    purpose:
+      "Après un témoignage envoyé ou validé depuis ce navigateur, le jour où le bouton «\u00a0Témoigner\u00a0» vous le propose de nouveau. Rien n'est envoyé",
+    until: "Ce jour-là",
+  },
+  {
+    name: "ac:…",
+    kind: "Stockage local",
+    purpose:
+      "Vos réglages d'affichage de la carte, et le niveau de détail que cet appareil affiche sans ralentir (mesuré une fois)",
+    until: "Jusqu'à ce que vous l'effaciez",
   },
   {
     name: "theme",
