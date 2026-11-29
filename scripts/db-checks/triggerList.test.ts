@@ -46,8 +46,8 @@ const KEEP_ONE: FoundTrigger = {
 };
 const STRAY: FoundTrigger = {
   table: "auth.users",
-  trigger: "on_signup_role",
-  function: "public.grant_role",
+  trigger: "stray_trigger",
+  function: "public.stray_fn",
   enabled: "O",
 };
 
@@ -85,7 +85,7 @@ test("a trigger no migration creates is named, with the function it runs", () =>
   assert.equal(checkCatalog(psqlLine([PROFILE_BOUND, STRAY, KEEP_ONE]), LIST, c.log), 1);
   assert.equal(
     c.err[0],
-    "unknown trigger on_signup_role on auth.users (runs public.grant_role): no migration creates it",
+    "unknown trigger stray_trigger on auth.users (runs public.stray_fn): no migration creates it",
   );
   assert.match(c.err.at(-1) ?? "", /differ from scripts\/db-checks\/triggers\.json/);
 });
@@ -214,7 +214,7 @@ test("the command line prints the query or compares a file", () => {
     assert.equal(main([ok], LIST, captured().log, write), 0);
     const c = captured();
     assert.equal(main([stray], LIST, c.log, write), 1);
-    assert.match(c.err[0], /unknown trigger on_signup_role on auth\.users/);
+    assert.match(c.err[0], /unknown trigger stray_trigger on auth\.users/);
     assert.equal(main([join(dir, "absent.json")], LIST, captured().log, write), 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
