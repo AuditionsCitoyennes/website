@@ -27,11 +27,13 @@ const KEY = "made-up-key-3f6c1d52-9a41-4f0e-8b77-0c1e5a2d9e10";
 const SERVICE_ROLE = "made-up-secret-value-Zk3/x+Q9=";
 const VERSION = "0123456789abcdef0123456789abcdef01234567";
 const IMAGE = `rg.fr-par.scw.cloud/toy/api@sha256:${"ab".repeat(32)}`;
+const PROXY_SECRET = "made-up-proxy-secret-7Hq2/vW9+eR4tY6uI8oP0aS=";
 
 interface Seen {
   method: string;
   path: string;
   key: string | undefined;
+  proxySecret: string | undefined;
   body: Record<string, unknown> | null;
 }
 
@@ -48,6 +50,13 @@ let httpsOnly = false;
 let containerState: { status: string; error_message?: string } = { status: "ready" };
 // A stand-in that accepts the HTTPS-only setting without applying it.
 let keepsPlainHttp = false;
+// The containers namespaces the project holds (a POST adds one).
+let containerNamespaces: { id: string; name: string }[] = [];
+// The tags of the registry's image `api`.
+let registryTags: { name: string; status: string; digest: string }[] = [];
+// Set: /health shows the version only to a call that carries this secret, as
+// production does.
+let healthSecret: string | null = null;
 let api = "";
 
 // The fields of CreateContainerRequest and UpdateContainerRequest in
@@ -85,11 +94,13 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
   req.on("end", () => {
     const url = new URL(req.url ?? "/", "http://stand-in");
     const key = req.headers["x-auth-token"];
+    const proxySecret = req.headers["x-proxy-secret"];
     const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
     seen.push({
       method: req.method ?? "",
       path: url.pathname,
       key: typeof key === "string" ? key : undefined,
+      proxySecret: typeof proxySecret === "string" ? proxySecret : undefined,
       body,
     });
     const json = (status: number, body: unknown) => {
@@ -97,15 +108,32 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       res.end(typeof body === "string" ? body : JSON.stringify(body));
     };
     const p = url.pathname;
-    if (p === "/health") return json(200, { version: VERSION });
+    if (p === "/health") {
+      const shown = healthSecret === null || proxySecret === healthSecret;
+      return json(200, shown ? { status: "ok", version: VERSION } : { status: "ok" });
+    }
     if (p.endsWith("/registry/v1/regions/fr-par/namespaces")) {
       return json(200, {
         namespaces: [{ id: "r1", name: "toy", endpoint: "rg.fr-par.scw.cloud/toy" }],
       });
     }
-    if (p.endsWith("/containers/v1/regions/fr-par/namespaces")) {
-      return json(200, { namespaces: [{ id: "n1", name: "staging" }] });
+    if (p.endsWith("/registry/v1/regions/fr-par/images")) {
+      return json(200, { images: [{ id: "i1", name: "api" }] });
     }
+    if (p.endsWith("/registry/v1/regions/fr-par/images/i1/tags")) {
+      const name = url.searchParams.get("name");
+      return json(200, { tags: registryTags.filter((t) => name === null || t.name === name) });
+    }
+    if (p.endsWith("/containers/v1/regions/fr-par/namespaces")) {
+      if (req.method === "POST") {
+        const created = { id: `n${containerNamespaces.length + 1}`, name: String(body?.name) };
+        containerNamespaces.push(created);
+        return json(200, created);
+      }
+      return json(200, { namespaces: containerNamespaces });
+    }
+    const namespace = containerNamespaces.find((n) => p.endsWith(`/namespaces/${n.id}`));
+    if (namespace) return json(200, { ...namespace, status: "ready" });
     if (p.endsWith("/containers") && req.method === "GET") {
       return json(200, { containers: containerExists ? [{ id: "c1", name: "toy-api" }] : [] });
     }
@@ -171,6 +199,8 @@ function standIn(existing: boolean): void {
   httpsOnly = false;
   containerState = { status: "ready" };
   keepsPlainHttp = false;
+  containerNamespaces = [{ id: "n1", name: "staging" }];
+  healthSecret = null;
 }
 
 /** Runs the script (the stand-in answers from this process, so not spawnSync). */
@@ -352,4 +382,97 @@ test("a container in error: Scaleway's message on one line, no value given back"
   assert.deepEqual(lines, [
     '::error::container error: "start failed with SUPABASE_SERVICE_ROLE_KEY=***\\n::warning::a second line"',
   ]);
+});
+
+test("deploy: production's namespace and container are created under the names it is given", async () => {
+  standIn(false);
+  const r = await run("deploy", {
+    ...CONTAINER_ENV,
+    ENV_APP_ENV: "production",
+    CONTAINERS_NAMESPACE: "production",
+    CONTAINER_NAME: "auditions-api",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const posts = seen.filter((call) => call.method === "POST");
+  assert.deepEqual(
+    posts.map((call) => [call.path.split("/").pop(), call.body?.name]),
+    [
+      ["namespaces", "production"],
+      ["containers", "auditions-api"],
+    ],
+  );
+  const created = posts[1];
+  assert.equal(created.body?.namespace_id, "n2");
+  assert.deepEqual(created.body?.environment_variables, { APP_ENV: "production" });
+});
+
+test("deploy: /health is asked with the proxy's secret, which is on no command line", async () => {
+  standIn(true);
+  healthSecret = PROXY_SECRET;
+  const r = await run("deploy", { ...CONTAINER_ENV, SECRET_PROXY_SECRET: PROXY_SECRET });
+  assert.equal(r.status, 0, r.stderr);
+  const health = seen.filter((call) => call.path === "/health");
+  assert.ok(health.length > 0);
+  for (const call of health) {
+    assert.equal(call.proxySecret, PROXY_SECRET);
+    // The Scaleway key goes to Scaleway only.
+    assert.equal(call.key, undefined);
+  }
+  for (const call of seen.filter((c) => c.path !== "/health")) {
+    assert.equal(call.proxySecret, undefined);
+  }
+  const updated = seen.find((call) => call.method === "PATCH");
+  assert.deepEqual(updated?.body?.secret_environment_variables, {
+    SUPABASE_SERVICE_ROLE_KEY: SERVICE_ROLE,
+    PROXY_SECRET,
+  });
+  assert.ok(!r.curlArguments.includes(PROXY_SECRET));
+  assert.ok(!(r.stdout + r.stderr).includes(PROXY_SECRET));
+});
+
+test("image: the tag's image by its digest, at the registry's endpoint", async () => {
+  standIn(true);
+  const digest = `sha256:${"cd".repeat(32)}`;
+  registryTags = [
+    { name: "buildcache", status: "ready", digest: `sha256:${"ef".repeat(32)}` },
+    { name: VERSION, status: "ready", digest },
+  ];
+  const r = await run("image", { IMAGE_TAG: VERSION });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), `rg.fr-par.scw.cloud/toy/api@${digest}`);
+  for (const call of seen) assert.equal(call.key, KEY);
+  assert.ok(!r.curlArguments.includes(KEY));
+});
+
+test("image: a tag the registry does not hold, or not ready, fails with nothing on stdout", async () => {
+  standIn(true);
+  registryTags = [{ name: VERSION, status: "deleting", digest: `sha256:${"cd".repeat(32)}` }];
+  for (const tag of [VERSION, "f".repeat(40)]) {
+    const r = await run("image", { IMAGE_TAG: tag });
+    assert.equal(r.status, 1);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, new RegExp(`::error::the registry toy holds no image api:${tag}`));
+  }
+});
+
+test("image: a value that is no image tag is refused before any call", async () => {
+  standIn(true);
+  const r = await run("image", { IMAGE_TAG: "x&name=y" });
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout, "");
+  assert.match(r.stderr, /::error::IMAGE_TAG is not an image tag/);
+  assert.deepEqual(seen, []);
+});
+
+test("prune: fewer than five images kept, or a value that is no number, is refused before any call", async () => {
+  standIn(true);
+  for (const keep of ["0", "4", "-1", "x", "1e3", ""]) {
+    const r = await run("prune", { KEEP_TAGS: keep });
+    assert.equal(r.status, 1, keep);
+    assert.match(
+      r.stderr,
+      keep === "" ? /KEEP_TAGS/ : /::error::KEEP_TAGS is the number of images to keep/,
+    );
+    assert.deepEqual(seen, [], keep);
+  }
 });

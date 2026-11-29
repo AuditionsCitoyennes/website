@@ -1,0 +1,708 @@
+name: Deploy production
+
+# The API and the site to production, by hand only: Actions → Deploy
+# production → Run workflow, from dev. Setup, the rehearsal, switch day and the
+# way back: docs/production.md.
+#
+# What goes out: by default the commit staging runs (its API's /health
+# version, its site's last deploy from dev), so production gets what was
+# tried there; else a commit of dev's history, given by hand. To roll back:
+# an API image production's registry already holds, and/or an earlier version
+# of the production Worker, deployed as they are, without a build.
+#
+# Jobs. `plan` holds no secret: it settles the commit and the hosts. `api`
+# and `site` run in the GitHub environment `production` (a required reviewer,
+# the branch dev only) and read its secrets there, each given to the steps
+# that use it. `site-build` builds the site with no secret, outside any
+# environment, and hands the files over as an artifact: `site` runs no package
+# script and no build. The tools (scripts/deploy, wrangler) come from this
+# workflow's own commit; what is built and deployed comes from the target
+# commit, checked out apart, in target/.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: What to deploy
+        type: choice
+        options: [both, api, site]
+        default: both
+      commit:
+        description: A commit of dev (empty = the one staging runs)
+        type: string
+        default: ""
+      api_image:
+        description: "API rollback: a tag of production's registry (a commit SHA), deployed without a build"
+        type: string
+        default: ""
+      worker_version:
+        description: "Site rollback: a version id of the production Worker, made current again"
+        type: string
+        default: ""
+
+# One deploy at a time, never cut off halfway.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Production's Supabase project, shared with the previous site until it is
+  # switched off. Public: the browser gets it anyway.
+  SUPABASE_URL: https://nnnhefcdanzxsgnaletc.supabase.co
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The staging site's last deploy, read from its runs.
+      actions: read
+    outputs:
+      sha: ${{ steps.what.outputs.sha }}
+      api: ${{ steps.what.outputs.api }}
+      site: ${{ steps.what.outputs.site }}
+      api_image: ${{ steps.what.outputs.api_image }}
+      worker_version: ${{ steps.what.outputs.worker_version }}
+      host: ${{ steps.hosts.outputs.host }}
+      origin: ${{ steps.hosts.outputs.origin }}
+      domains: ${{ steps.hosts.outputs.domains }}
+      alias: ${{ steps.hosts.outputs.alias }}
+    steps:
+      # The environment allows dev only; this says so before anything waits
+      # for a review.
+      - name: From dev only
+        if: github.ref != 'refs/heads/dev'
+        run: |
+          echo "::error::run this workflow from dev"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # dev's whole history: a commit to deploy must be in it.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # For the TypeScript of scripts/deploy, which this node runs as it is.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Hosts
+        id: hosts
+        env:
+          PROD_SITE_HOST: ${{ vars.PROD_SITE_HOST }}
+          PROD_REHEARSAL_HOST: ${{ vars.PROD_REHEARSAL_HOST }}
+          PROD_ATTACH_DOMAINS: ${{ vars.PROD_ATTACH_DOMAINS }}
+        run: |
+          # Its error line is printed whether it fails or not.
+          status=0
+          hosts=$(node scripts/deploy/productionSite.ts hosts apps/web/wrangler.jsonc) || status=$?
+          echo "$hosts"
+          [ "$status" = 0 ] || exit 1
+          echo "$hosts" >> "$GITHUB_OUTPUT"
+
+      - name: What is deployed
+        id: what
+        env:
+          TARGET: ${{ inputs.target }}
+          COMMIT: ${{ inputs.commit }}
+          API_IMAGE: ${{ inputs.api_image }}
+          WORKER_VERSION: ${{ inputs.worker_version }}
+          ORIGIN: ${{ steps.hosts.outputs.origin }}
+          DOMAINS: ${{ steps.hosts.outputs.domains }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          sha_re='^[0-9a-f]{40}$'
+          in_dev() { git merge-base --is-ancestor "$1" "$GITHUB_SHA"; }
+          api=false
+          site=false
+          case "$TARGET" in
+            both) api=true site=true ;;
+            api) api=true ;;
+            site) site=true ;;
+            *) fail "unknown target $TARGET" ;;
+          esac
+
+          staging_api=$(node scripts/deploy/productionSite.ts staging-api apps/web/wrangler.jsonc) ||
+            fail "${staging_api#::error::}"
+          # Read for every run (the summary says them); needed for the default.
+          staging_api_version=$(curl -sS --fail --max-time 15 "$staging_api/health" | jq -r '.version // empty' || true)
+          staging_site_version=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow deploy-staging-web.yml \
+            --branch dev --event push --status success --limit 1 --json headSha --jq '.[0].headSha // empty' || true)
+
+          if [ -n "$API_IMAGE$WORKER_VERSION" ]; then
+            # A rollback deploys what it names, and only that.
+            [ -z "$COMMIT" ] || fail "a rollback takes api_image and/or worker_version, not a commit"
+            if $api && [ -z "$API_IMAGE" ]; then fail "target $TARGET: give api_image too, or pick the target site"; fi
+            if $site && [ -z "$WORKER_VERSION" ]; then fail "target $TARGET: give worker_version too, or pick the target api"; fi
+            if ! $api && [ -n "$API_IMAGE" ]; then fail "api_image is for the target api or both"; fi
+            if ! $site && [ -n "$WORKER_VERSION" ]; then fail "worker_version is for the target site or both"; fi
+            if [ -n "$API_IMAGE" ]; then
+              [[ "$API_IMAGE" =~ $sha_re ]] || fail "api_image is the full commit SHA an image is tagged with"
+              in_dev "$API_IMAGE" || fail "$API_IMAGE is not in dev's history"
+            fi
+            if [ -n "$WORKER_VERSION" ] &&
+              ! [[ "$WORKER_VERSION" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+              fail "worker_version is a version id (Cloudflare → the Worker → Deployments)"
+            fi
+            sha=$API_IMAGE
+          elif [ -n "$COMMIT" ]; then
+            [[ "$COMMIT" =~ ^[0-9a-f]{7,40}$ ]] || fail "commit is a commit SHA"
+            sha=$(git rev-parse --verify --quiet "$COMMIT^{commit}") || fail "no commit $COMMIT here"
+            in_dev "$sha" || fail "$sha is not in dev's history"
+          else
+            # What staging runs: its API's version and its site's last deploy;
+            # with both, the later one, provided the other part did not change
+            # in between (then staging runs all of it).
+            [[ "$staging_api_version" =~ $sha_re ]] || fail "staging's API ($staging_api/health) gives no version: give the commit"
+            [[ "$staging_site_version" =~ $sha_re ]] || fail "no successful staging site deploy from dev: give the commit"
+            in_dev "$staging_api_version" || fail "staging's API runs $staging_api_version, not in dev's history"
+            in_dev "$staging_site_version" || fail "staging's site runs $staging_site_version, not in dev's history"
+            if ! $site; then
+              sha=$staging_api_version
+            elif ! $api; then
+              sha=$staging_site_version
+            elif git merge-base --is-ancestor "$staging_api_version" "$staging_site_version"; then
+              sha=$staging_site_version
+            else
+              sha=$staging_api_version
+            fi
+            if $api && ! git diff --quiet "$staging_api_version" "$sha" -- apps/api packages/shared package.json package-lock.json; then
+              fail "staging's API runs $staging_api_version and the API changed up to $sha: deploy staging first, or give the commit"
+            fi
+            if $site && ! git diff --quiet "$staging_site_version" "$sha" -- apps/web packages/shared package.json package-lock.json scripts/deploy/outlines.sh; then
+              fail "staging's site runs $staging_site_version and the site changed up to $sha: deploy staging first, or give the commit"
+            fi
+          fi
+          # Production takes nothing older than the commit that brought this
+          # workflow: before it, neither the API nor the site was made for
+          # production.
+          first=$(git log --diff-filter=A --format=%H "$GITHUB_SHA" -- .github/workflows/deploy-production.yml | tail -1)
+          [[ "$first" =~ $sha_re ]] || fail "no commit of dev's history adds this workflow"
+          if [ -n "$sha" ] && ! git merge-base --is-ancestor "$first" "$sha"; then
+            fail "$sha is older than $first, which brought production's deploy: production takes nothing before it"
+          fi
+          # The production Worker's settings in the file wrangler reads: the
+          # commit's for a deploy, this workflow's for a rollback.
+          if $site; then
+            worker_file="$RUNNER_TEMP/wrangler.jsonc"
+            if [ -n "$WORKER_VERSION" ]; then
+              cp apps/web/wrangler.jsonc "$worker_file"
+            else
+              git show "$sha:apps/web/wrangler.jsonc" > "$worker_file" || fail "$sha has no apps/web/wrangler.jsonc"
+            fi
+            worker=$(node scripts/deploy/productionSite.ts worker "$worker_file") || fail "${sha:-this workflow}: ${worker#::error::}"
+            echo "$worker"
+          fi
+          {
+            echo "sha=$sha"
+            echo "api=$api"
+            echo "site=$site"
+            echo "api_image=$API_IMAGE"
+            echo "worker_version=$WORKER_VERSION"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Production deploy"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Target | $TARGET |"
+            echo "| Commit | \`${sha:-none}\` |"
+            echo "| API rollback to the image | \`${API_IMAGE:-no}\` |"
+            echo "| Site rollback to the Worker version | \`${WORKER_VERSION:-no}\` |"
+            echo "| Site | $ORIGIN |"
+            echo "| Custom domains | $DOMAINS |"
+            echo "| Staging's API runs | \`${staging_api_version:-?}\` |"
+            echo "| Staging's site runs | \`${staging_site_version:-?}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  api:
+    needs: plan
+    if: needs.plan.outputs.api == 'true'
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 30
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
+    env:
+      SCW_REGION: fr-par
+      SCW_PROJECT_ID: ${{ vars.PROD_SCW_PROJECT_ID }}
+      REGISTRY_NAMESPACE: ${{ vars.PROD_SCW_REGISTRY_NAMESPACE }}
+      CONTAINERS_NAMESPACE: production
+      # Scaleway: 4 to 34 characters.
+      CONTAINER_NAME: auditions-api
+      VERSION: ${{ needs.plan.outputs.sha }}
+      API_IMAGE: ${{ needs.plan.outputs.api_image }}
+    steps:
+      # Only whether each setting is there comes here, not the secrets' values.
+      - name: Check the settings
+        env:
+          SCW_SECRET_KEY: ${{ secrets.PROD_SCW_SECRET_KEY != '' && 'set' || '' }}
+          SUPABASE_SECRET: ${{ secrets.PROD_SUPABASE_SECRET_KEY != '' && 'set' || '' }}
+          RESEND_API_KEY: ${{ secrets.PROD_RESEND_API_KEY != '' && 'set' || '' }}
+          PROXY_SECRET: ${{ secrets.PROD_PROXY_SECRET != '' && 'set' || '' }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ vars.PROD_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          missing=""
+          for name in SCW_PROJECT_ID SCW_SECRET_KEY REGISTRY_NAMESPACE SUPABASE_SECRET RESEND_API_KEY PROXY_SECRET SUPABASE_PUBLISHABLE_KEY; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Not set:$missing — see docs/production.md"
+            exit 1
+          fi
+
+      # The tools: this workflow's commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # What is built: the target commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.API_IMAGE == ''
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: target
+          persist-credentials: false
+
+      - name: Registry
+        id: registry
+        env:
+          SCW_SECRET_KEY: ${{ secrets.PROD_SCW_SECRET_KEY }}
+        run: |
+          endpoint=$(scripts/deploy/scaleway.sh registry)
+          echo "endpoint=$endpoint" >> "$GITHUB_OUTPUT"
+
+      # Built here, from the commit staging ran, into production's own
+      # registry: production's key reaches nothing of staging's project. The
+      # Dockerfile names its base image by digest and npm ci follows the
+      # lockfile, so the image holds what staging's held. Three tries, as on
+      # staging; the layers come back from this registry's build cache.
+      - name: Build and push the image
+        id: image
+        if: env.API_IMAGE == ''
+        env:
+          SCW_SECRET_KEY: ${{ secrets.PROD_SCW_SECRET_KEY }}
+          REGISTRY: ${{ steps.registry.outputs.endpoint }}
+        run: |
+          echo "$SCW_SECRET_KEY" | docker login "${REGISTRY%%/*}" -u nologin --password-stdin
+          # The registry's credentials go with this step.
+          trap 'docker logout "${REGISTRY%%/*}" >/dev/null' EXIT
+          docker buildx create --use --name ci >/dev/null
+          for attempt in 1 2 3; do
+            if docker buildx build target --file target/apps/api/Dockerfile \
+              --build-arg APP_VERSION="$VERSION" \
+              --tag "$REGISTRY/api:$VERSION" \
+              --cache-from "type=registry,ref=$REGISTRY/api:buildcache" \
+              --cache-to "type=registry,ref=$REGISTRY/api:buildcache,mode=max" \
+              --metadata-file "$RUNNER_TEMP/image.json" \
+              --push; then
+              digest=$(jq -r '."containerimage.digest" // empty' "$RUNNER_TEMP/image.json")
+              if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "::error::the build gave no digest for the pushed image"
+                exit 1
+              fi
+              echo "ref=$REGISTRY/api@$digest" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::build attempt $attempt failed"
+            sleep $((attempt * 20))
+          done
+          exit 1
+
+      # A rollback: the image built earlier under that commit, by its digest.
+      - name: Find the image to roll back to
+        id: rollback
+        if: env.API_IMAGE != ''
+        env:
+          SCW_SECRET_KEY: ${{ secrets.PROD_SCW_SECRET_KEY }}
+          IMAGE_TAG: ${{ env.API_IMAGE }}
+        run: |
+          ref=$(scripts/deploy/scaleway.sh image)
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy
+        id: deploy
+        env:
+          SCW_SECRET_KEY: ${{ secrets.PROD_SCW_SECRET_KEY }}
+          IMAGE: ${{ steps.image.outputs.ref || steps.rollback.outputs.ref }}
+          # One instance, always on: Supabase Auth gives its email hook 5 s,
+          # less than a cold start. The rate limits are per process, hence one
+          # instance at most.
+          MIN_SCALE: 1
+          MAX_SCALE: 1
+          MEMORY_MB: ${{ vars.PROD_MEMORY_MB || '512' }}
+          # The container's environment (apps/api/.env.example). Public values
+          # only here; secrets below, from the environment's secrets. No
+          # EMAIL_MODE: production sends for real ("live", its default).
+          ENV_APP_ENV: production
+          ENV_LOG_LEVEL: info
+          # The site's address as this deploy serves it: the rehearsal host
+          # until PROD_ATTACH_DOMAINS, then the public one (CORS, the links
+          # of the emails).
+          ENV_PUBLIC_APP_URL: ${{ needs.plan.outputs.origin }}
+          ENV_WEB_ORIGIN: ${{ needs.plan.outputs.origin }}
+          ENV_SUPABASE_URL: ${{ env.SUPABASE_URL }}
+          ENV_SUPABASE_ANON_KEY: ${{ vars.PROD_SUPABASE_PUBLISHABLE_KEY }}
+          # Scaleway's proxies, as on staging: one inside the container, the
+          # others in front of it on private addresses.
+          ENV_TRUST_PROXY: 127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7
+          # The map from the places stored with the auditions; the placement
+          # job places what the previous site writes, while it still runs.
+          ENV_MAP_SOURCE: db
+          ENV_PLACEMENT_JOB: "true"
+          # The API answers the site's Worker only, apart from /health and
+          # Supabase Auth's signed hook.
+          ENV_REQUIRE_PROXY: "true"
+          SECRET_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.PROD_SUPABASE_SECRET_KEY }}
+          SECRET_RESEND_API_KEY: ${{ secrets.PROD_RESEND_API_KEY }}
+          # Shared with the production Worker (the site job below).
+          SECRET_PROXY_SECRET: ${{ secrets.PROD_PROXY_SECRET }}
+          # Options that are off until their variable or secret is given a
+          # value: an empty one is left out of the container, which keeps the
+          # API's own default (docs/feature-flags.md, docs/production.md).
+          SECRET_SEND_EMAIL_HOOK_SECRET: ${{ secrets.PROD_SEND_EMAIL_HOOK_SECRET }}
+          SECRET_ANTHROPIC_API_KEY: ${{ secrets.PROD_ANTHROPIC_API_KEY }}
+          SECRET_TURNSTILE_SECRET_KEY: ${{ secrets.PROD_TURNSTILE_SECRET_KEY }}
+          ENV_BAN_BASE_URL: ${{ vars.PROD_BAN_BASE_URL }}
+          ENV_ADMIN_MFA: ${{ vars.PROD_ADMIN_MFA }}
+          ENV_JWT_ALGS: ${{ vars.PROD_JWT_ALGS }}
+          ENV_JWT_ISSUER: ${{ vars.PROD_JWT_ISSUER }}
+        run: |
+          url=$(scripts/deploy/scaleway.sh deploy)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      # The deploy waited for its version on /health, asked with the proxy's
+      # secret. Now: its database key works, it serves the stored places, it
+      # has no test outbox, and its own address answers nobody but the Worker.
+      - name: Check the deployed API
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+          PROXY_SECRET: ${{ secrets.PROD_PROXY_SECRET }}
+        run: |
+          # The secret, in a file curl reads its header from: it is on no
+          # command line.
+          worker="$RUNNER_TEMP/worker.headers"
+          trap 'rm -f "$worker"' EXIT
+          (umask 077 && printf 'X-Proxy-Secret: %s\n' "$PROXY_SECRET" > "$worker")
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          health=$(curl -sS --fail --max-time 15 -H @"$worker" "$URL/health")
+          echo "$health" | jq .
+          [ "$(jq -r .version <<<"$health")" = "$VERSION" ] || fail "/health does not answer the version $VERSION"
+          [ "$(jq -r .serviceRole <<<"$health")" = "true" ] || fail "the API has no service role key"
+          # As anyone: up, and no more than that (an API from before that rule
+          # also says its version).
+          public=$(curl -sS --fail --max-time 15 "$URL/health")
+          jq -e '.status == "ok" and (has("ip") | not) and (has("details") | not)' <<<"$public" >/dev/null ||
+            fail "/health tells anyone more than it should: $public"
+          # A place read, through the service role's read functions.
+          facets=$(curl -sS --fail --max-time 30 -H @"$worker" "$URL/api/places/facets") ||
+            fail "/api/places/facets does not answer the Worker's secret"
+          jq -e '.themes | type == "array"' <<<"$facets" >/dev/null || fail "/api/places/facets: no themes"
+          # The map's own read, from the stored places: it needs the place
+          # migrations on the production database. (/api/map is not served in
+          # production.)
+          code=$(curl -sS -o "$RUNNER_TEMP/places.json" -w '%{http_code}' --max-time 30 -H @"$worker" "$URL/api/places?unit=world")
+          [ "$code" = 200 ] || fail "/api/places?unit=world answers $code: are the place migrations on the production database?"
+          jq -e '.unit == "world"' "$RUNNER_TEMP/places.json" >/dev/null ||
+            fail "/api/places?unit=world is not the API's answer"
+          # Production has no test outbox.
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -H @"$worker" "$URL/api/outbox")
+          [ "$code" = 404 ] || fail "/api/outbox answers $code: production must not serve it"
+          # Straight to the API's address without the secret: refused.
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$URL/api/places/facets")
+          [ "$code" = 403 ] || fail "$URL/api/places/facets answers $code without the Worker's secret"
+          {
+            echo "### Production API deployed"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| URL (the variable PROD_API_ORIGIN) | $URL |"
+            echo "| Version | \`$VERSION\` |"
+            echo "| Image | \`${API_IMAGE:+rollback to }$VERSION\` |"
+            echo "| Supabase Auth email hook URL | $URL/api/hooks/send-email |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # More than staging keeps: each kept image is a way back.
+      - name: Keep the latest images
+        if: env.API_IMAGE == ''
+        continue-on-error: true
+        env:
+          SCW_SECRET_KEY: ${{ secrets.PROD_SCW_SECRET_KEY }}
+          KEEP_TAGS: ${{ vars.PROD_KEEP_TAGS || '30' }}
+        run: scripts/deploy/scaleway.sh prune
+
+  site-build:
+    needs: plan
+    if: needs.plan.outputs.site == 'true' && needs.plan.outputs.worker_version == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      outlines: ${{ steps.outlines.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: target
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: target/.nvmrc
+          cache: npm
+          cache-dependency-path: target/package-lock.json
+
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: target
+
+      - name: Fetch the outline build
+        working-directory: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/deploy/outlines.sh fetch
+
+      # Public values only: what the browser gets anyway. No VITE_ANALYSES
+      # and VITE_APP_ENV=production: neither the Analyses nor the testing
+      # tools are built in, and no page says noindex.
+      - name: Build
+        working-directory: target
+        env:
+          VITE_APP_ENV: production
+          VITE_SUPABASE_URL: ${{ env.SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.PROD_SUPABASE_PUBLISHABLE_KEY }}
+          # Empty: the API is the site's own /api (the Worker forwards it).
+          VITE_API_URL: ""
+          VITE_MAPBOX_TOKEN: ${{ vars.PROD_MAPBOX_TOKEN }}
+          VITE_MAPBOX_STYLE: ${{ vars.PROD_MAPBOX_STYLE }}
+          # Options that are off until their variable is given a value.
+          VITE_TURNSTILE_SITE_KEY: ${{ vars.PROD_VITE_TURNSTILE_SITE_KEY }}
+          VITE_CSP: ${{ vars.PROD_VITE_CSP }}
+        run: |
+          unset VITE_ANALYSES
+          for name in VITE_TURNSTILE_SITE_KEY VITE_CSP; do
+            [ -n "${!name}" ] || unset "$name"
+          done
+          npm run build --workspace=@ac/web
+
+      # Before the outline files are added: the build itself, read by this
+      # workflow's own check.
+      - name: Check the build
+        env:
+          VITE_SUPABASE_URL: ${{ env.SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ vars.PROD_SUPABASE_PUBLISHABLE_KEY }}
+          VITE_MAPBOX_TOKEN: ${{ vars.PROD_MAPBOX_TOKEN }}
+          VITE_MAPBOX_STYLE: ${{ vars.PROD_MAPBOX_STYLE }}
+        run: |
+          node scripts/deploy/productionBundle.ts target/apps/web/dist \
+            --expect VITE_SUPABASE_URL --expect VITE_SUPABASE_PUBLISHABLE_KEY \
+            --expect VITE_MAPBOX_TOKEN --expect VITE_MAPBOX_STYLE
+
+      - name: Add the outline build
+        id: outlines
+        working-directory: target
+        run: scripts/deploy/outlines.sh install
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site-production
+          path: target/apps/web/dist
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  site:
+    needs: [plan, api, site-build]
+    # After the API when both go (never a site against an API that failed);
+    # without a build for a rollback.
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.site == 'true' &&
+      (needs.api.result == 'success' || needs.api.result == 'skipped') &&
+      (needs.site-build.result == 'success' ||
+       (needs.site-build.result == 'skipped' && needs.plan.outputs.worker_version != '')) }}
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 25
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.PROD_CLOUDFLARE_ACCOUNT_ID }}
+      API_ORIGIN: ${{ vars.PROD_API_ORIGIN }}
+      SHA: ${{ needs.plan.outputs.sha }}
+      WORKER_VERSION: ${{ needs.plan.outputs.worker_version }}
+      ORIGIN: ${{ needs.plan.outputs.origin }}
+      DOMAINS: ${{ needs.plan.outputs.domains }}
+      ALIAS: ${{ needs.plan.outputs.alias }}
+    steps:
+      - name: Check the settings
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PROD_CLOUDFLARE_API_TOKEN != '' && 'set' || '' }}
+          PROXY_SECRET: ${{ secrets.PROD_PROXY_SECRET != '' && 'set' || '' }}
+          # The URL the API deploy of this run gave, if it ran.
+          DEPLOYED: ${{ needs.api.outputs.url }}
+        run: |
+          missing=""
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID PROXY_SECRET API_ORIGIN; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Not set:$missing — see docs/production.md"
+            exit 1
+          fi
+          if ! [[ "$API_ORIGIN" =~ ^https://[a-z0-9.-]+$ ]]; then
+            echo "::error::PROD_API_ORIGIN is the API's https origin alone"
+            exit 1
+          fi
+          if [ -n "$DEPLOYED" ] && [ "$DEPLOYED" != "$API_ORIGIN" ]; then
+            echo "::error::PROD_API_ORIGIN is $API_ORIGIN, the API this run deployed is at $DEPLOYED: set the variable to it and run the target site"
+            exit 1
+          fi
+
+      # wrangler, the version and the files this workflow's package-lock.json
+      # names.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Worker's code and settings, from the target commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.WORKER_VERSION == ''
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: target
+          persist-credentials: false
+
+      # No cache: nothing the build job wrote comes here but the artifact.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.WORKER_VERSION == ''
+        with:
+          name: site-production
+          path: target/apps/web/dist
+
+      # The custom domains named here are the Worker's whole set: one it had
+      # and is no longer given is detached, and a DNS record of the same name
+      # is replaced (wrangler, run without a terminal). PROD_ATTACH_DOMAINS
+      # says which: docs/production.md.
+      - name: Deploy
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PROD_CLOUDFLARE_API_TOKEN }}
+          PROXY_SECRET: ${{ secrets.PROD_PROXY_SECRET }}
+        run: |
+          wrangler="$GITHUB_WORKSPACE/node_modules/.bin/wrangler"
+          if [ -n "$WORKER_VERSION" ]; then
+            # The version's own files, code, settings and secrets.
+            cd apps/web
+            "$wrangler" rollback "$WORKER_VERSION" --env production --yes \
+              --message "rollback, run $GITHUB_RUN_ID"
+            echo "version=$WORKER_VERSION" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          secrets="$RUNNER_TEMP/secrets.env"
+          trap 'rm -f "$secrets"' EXIT
+          (umask 077 && printf 'PROXY_SECRET=%s\n' "$PROXY_SECRET" > "$secrets")
+          flags=()
+          for domain in $DOMAINS; do flags+=(--domain "$domain"); done
+          cd target/apps/web
+          set -o pipefail
+          "$wrangler" deploy --env production --secrets-file "$secrets" \
+            --var "API_ORIGIN:$API_ORIGIN" "${flags[@]}" --message "$SHA" | tee "$RUNNER_TEMP/deploy.log"
+          # The version a rollback to this deploy names.
+          version=$(sed -n 's/^Current Version ID: *\([0-9a-f-]\{36\}\)$/\1/p' "$RUNNER_TEMP/deploy.log" | head -1)
+          [ -n "$version" ] || echo "::warning::no version id in wrangler's output: Cloudflare → auditions-production → Deployments has it"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Asked as any visitor: no Access pass, no secret. The site is public.
+      - name: Check the site
+        env:
+          BUILD: ${{ needs.site-build.outputs.outlines }}
+          VERSION: ${{ steps.deploy.outputs.version }}
+        run: |
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          # A new custom domain waits for its certificate (minutes, the first
+          # time).
+          for _ in $(seq 1 60); do
+            code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "$ORIGIN/" || true)
+            [ "$code" = 200 ] && break
+            if [ "$code" = 302 ] || [ "$code" = 401 ] || [ "$code" = 403 ]; then
+              fail "$ORIGIN/ answers $code: something stands in front of it (Cloudflare Access?); production is public"
+            fi
+            sleep 10
+          done
+          [ "$code" = 200 ] || fail "$ORIGIN/ answers $code"
+          for path in / /temoignages; do
+            page=$(curl -sSf --max-time 10 -D "$RUNNER_TEMP/page.headers" "$ORIGIN$path") || page=""
+            grep -q '<div id="app"' <<<"$page" || fail "$ORIGIN$path is not the app's page"
+          done
+          if grep -qi '^x-robots-tag:' "$RUNNER_TEMP/page.headers"; then
+            fail "$ORIGIN/ answers with an X-Robots-Tag: search engines would leave the site"
+          fi
+          robots=$(curl -sS --max-time 10 -D "$RUNNER_TEMP/robots.headers" "$ORIGIN/robots.txt" || true)
+          if grep -qi '^content-type: text/plain' "$RUNNER_TEMP/robots.headers" &&
+            grep -qiE '^\s*disallow\s*:\s*/\s*$' <<<"$robots"; then
+            fail "$ORIGIN/robots.txt turns every search engine away"
+          fi
+          # The API through the Worker: up, its database read with the shared
+          # secret (the API answers the Worker only), and its WEB_ORIGIN this
+          # site (the API was deployed for the same hosts).
+          health=$(curl -sSf --max-time 20 "$ORIGIN/api/health")
+          jq -e '.status == "ok"' <<<"$health" >/dev/null || fail "/api/health: $health"
+          facets=$(curl -sSf --max-time 30 -D "$RUNNER_TEMP/api.headers" -H "Origin: $ORIGIN" "$ORIGIN/api/places/facets") ||
+            fail "$ORIGIN/api/places/facets does not answer: PROD_PROXY_SECRET the same on both sides? PROD_API_ORIGIN?"
+          jq -e '.themes | type == "array"' <<<"$facets" >/dev/null || fail "/api/places/facets is not the API's answer"
+          allowed=$(sed -n 's/^access-control-allow-origin: *//Ip' "$RUNNER_TEMP/api.headers" | tr -d '\r')
+          [ "$allowed" = "$ORIGIN" ] ||
+            fail "the API's WEB_ORIGIN is ${allowed:-unset}, not $ORIGIN: deploy the API with the same PROD_ATTACH_DOMAINS (target both)"
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$ORIGIN/api/outbox")
+          [ "$code" = 404 ] || fail "$ORIGIN/api/outbox answers $code: production must not serve it"
+          # The public host's other name sends to it for good, path and query
+          # kept.
+          if [ -n "$ALIAS" ]; then
+            expected="$ORIGIN/temoignages?from=deploy"
+            for _ in $(seq 1 30); do
+              moved=$(curl -s --max-time 10 -o /dev/null -w '%{http_code} %{redirect_url}' \
+                "https://$ALIAS/temoignages?from=deploy" || true)
+              [[ "$moved" == "301 $expected" || "$moved" == "308 $expected" ]] && break
+              sleep 10
+            done
+            [[ "$moved" == "301 $expected" || "$moved" == "308 $expected" ]] ||
+              fail "https://$ALIAS answers \"$moved\", not a permanent redirect to $expected: the redirect rule of docs/production.md"
+          fi
+          # The outline build, served by the site (not for a rollback: the
+          # version carries its own).
+          if [ -n "$BUILD" ]; then
+            root=$(curl -sSf --max-time 20 "$ORIGIN/map-data/outlines/$BUILD/root.json" || true)
+            jq -e --arg b "$BUILD" '.v == 1 and .build == $b' <<<"$root" >/dev/null 2>&1 ||
+              fail "outline build $BUILD not served: see docs/map-outlines.md \"Hosting\""
+          fi
+          {
+            echo "### Production site deployed"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| URL | $ORIGIN |"
+            echo "| Commit | \`${SHA:-}\` |"
+            echo "| Worker version made current (a site rollback's worker_version) | \`${VERSION:-?}\` |"
+            echo "| Custom domains | $DOMAINS |"
+            echo "| Redirected to it | ${ALIAS:-none before the switch} |"
+          } >> "$GITHUB_STEP_SUMMARY"
