@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { after, before, beforeEach, test } from "node:test";
 import type { FastifyInstance } from "fastify";
+import { fakeToken } from "../../testing/fakes";
 
 // EMAIL_MODE=outbox end to end, Supabase stubbed: what an email kept in the
 // outbox says about who sent it, and the Send Email hook's signature.
@@ -11,6 +12,8 @@ const SECRET_BYTES = randomBytes(32);
 const HOOK_SECRET = `v1,whsec_${SECRET_BYTES.toString("base64")}`;
 const VIEWER = "0f8c2a1e-5b7d-4c3a-9e2f-1a2b3c4d5e6f";
 const CONFIG = new URL("../../config.ts", import.meta.url).href;
+// The admin whose session the test's write carries: only an admin's write is read.
+const SENDER = "00000000-0000-4000-8000-0000000000bb";
 
 Object.assign(process.env, {
   APP_ENV: "local",
@@ -55,6 +58,12 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
     if (init?.method === "DELETE") return new Response(null, { status: 204 });
     return Response.json([]);
   }
+  if (url.host === "supabase.test" && url.pathname === "/auth/v1/user") {
+    return Response.json({ id: SENDER, aud: "authenticated", email: "admin@example.test" });
+  }
+  if (url.host === "supabase.test" && url.pathname === "/rest/v1/user_roles") {
+    return Response.json([{ role: "admin" }]);
+  }
   throw new Error(`unexpected fetch: ${init?.method ?? "GET"} ${url}`);
 }) as typeof fetch;
 
@@ -92,7 +101,7 @@ test("an email sent by a request is kept, tagged with the browser that sent it",
   const res = await app.inject({
     method: "POST",
     url: "/test/send",
-    headers: { "x-outbox-viewer": VIEWER },
+    headers: { "x-outbox-viewer": VIEWER, authorization: `Bearer ${fakeToken(SENDER)}` },
     payload: { email: "temoin@exemple.fr" },
   });
   assert.equal(res.statusCode, 200);
@@ -102,7 +111,7 @@ test("an email sent by a request is kept, tagged with the browser that sent it",
   assert.deepEqual(row.recipients, ["temoin@exemple.fr"]);
   assert.equal(row.subject, "Validez votre témoignage");
   assert.equal(row.viewer, VIEWER);
-  assert.equal(row.user_id, null);
+  assert.equal(row.user_id, SENDER);
   assert.match(row.body_html ?? "", /\/verifier\/11111111-2222-4333-8444-555555555555/);
 });
 
@@ -110,7 +119,7 @@ test("a malformed browser id is not kept", async () => {
   await app.inject({
     method: "POST",
     url: "/test/send",
-    headers: { "x-outbox-viewer": "<script>" },
+    headers: { "x-outbox-viewer": "<script>", authorization: `Bearer ${fakeToken(SENDER)}` },
     payload: { email: "temoin@exemple.fr" },
   });
   assert.equal(inserted[0].viewer, null);

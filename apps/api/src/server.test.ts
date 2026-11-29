@@ -1,11 +1,16 @@
 import { strict as assert } from "node:assert";
+import { connect, type Socket } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+import { gzipSync } from "node:zlib";
 import { after, before, test } from "node:test";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 
-// What a failing request answers: a 4xx and a deliberate 503 keep their
-// wording; a plain 500 — an upstream's raw error text, an unmapped
-// exception — is answered with a generic line and the request id, and the
-// detail stays in the log.
+// What the server does around every route: what a failing request answers (a
+// 4xx and a deliberate 503 keep their wording; a plain 500 — an upstream's
+// raw error text, an unmapped exception — is answered with a generic line
+// and the request's id, the detail staying in the log), the headers of every
+// answer, what the log says of a route, and what is refused from a request's
+// first line: an overlong URL, a visitor's requests past the limit.
 
 Object.assign(process.env, {
   APP_ENV: "local",
@@ -20,6 +25,10 @@ globalThis.fetch = (async () => Response.json([])) as typeof fetch;
 
 const PG_TEXT = 'new row violates row-level security policy for table "testimonies"';
 
+/** What the handler of /t/slow waits for. */
+let answerSlow: (value: { ok: boolean }) => void = () => {};
+const slow = new Promise<{ ok: boolean }>((resolve) => (answerSlow = resolve));
+
 let app: FastifyInstance;
 before(async () => {
   const { buildServer } = await import("./server");
@@ -32,7 +41,14 @@ before(async () => {
   app.get("/t/closed", async (_req, reply) =>
     reply.serviceUnavailable("Le dépôt de témoignages en ligne n'est pas disponible."),
   );
-  app.post("/t/small", { bodyLimit: 16 }, async () => ({ ok: true }));
+  // Registered as the API's own routes are: after the plugins, compression among them.
+  app.register(async (routes) => {
+    routes.get("/t/big", async () => ({ padding: "x".repeat(4096) }));
+  });
+  app.get("/t/slow", () => slow);
+  app.get("/t/kept", async (_req, reply) =>
+    reply.header("Cache-Control", "public, max-age=60").send({ ok: true }),
+  );
   await app.ready();
 });
 after(async () => {
@@ -98,21 +114,142 @@ test("the plateau relief is the page's: /api/dem answers 404", async () => {
   }
 });
 
-test("a body past a route's limit is a 413, not a 500", async () => {
+const TOKEN = "11111111-2222-4333-8444-555555555555";
+
+test("a body past its route's limit is a 413, not a 500", async () => {
   const res = await app.inject({
     method: "POST",
-    url: "/t/small",
+    url: `/api/verify/${TOKEN}`,
     headers: { "content-type": "application/json" },
-    payload: JSON.stringify({ padding: "x".repeat(64) }),
+    payload: JSON.stringify({ action: "reject", padding: "x".repeat(64 * 1024) }),
+    remoteAddress: "10.9.0.1",
   });
   assert.equal(res.statusCode, 413);
 });
 
-test("the request id travels: X-Request-Id in, the same id in the 500's message", async () => {
+test("a request's id is the server's own: an X-Request-Id header is not taken", async () => {
   const res = await app.inject({
     method: "GET",
     url: "/t/throws",
-    headers: { "x-request-id": "cf-ray-123" },
+    headers: { "x-request-id": "chosen-by-the-client" },
   });
-  assert.match(res.json().message, /cf-ray-123/);
+  assert.equal(res.statusCode, 500);
+  assert.match(res.json().message, /^Une erreur est survenue \(référence : req-[a-z0-9]+\)\.$/);
+  assert.ok(!res.body.includes("chosen-by-the-client"));
+});
+
+test("every answer says nosniff, and no-store unless its route set a rule", async () => {
+  for (const url of ["/t/gone", "/t/throws", "/t/nowhere", "/api/health", `/api/verify/${TOKEN}`]) {
+    const res = await app.inject({ method: "GET", url, remoteAddress: "10.9.0.2" });
+    assert.equal(res.headers["x-content-type-options"], "nosniff", url);
+    assert.equal(res.headers["cache-control"], "no-store", url);
+  }
+  const kept = await app.inject({ method: "GET", url: "/t/kept" });
+  assert.equal(kept.headers["cache-control"], "public, max-age=60");
+  assert.equal(kept.headers["x-content-type-options"], "nosniff");
+});
+
+test("answers are gzipped or sent as they are: no other encoding is computed", async () => {
+  const gzip = await app.inject({ url: "/t/big", headers: { "accept-encoding": "gzip, br" } });
+  assert.equal(gzip.headers["content-encoding"], "gzip");
+  for (const encoding of ["br", "deflate", "zstd", "br, deflate, zstd"]) {
+    const res = await app.inject({ url: "/t/big", headers: { "accept-encoding": encoding } });
+    assert.equal(res.statusCode, 200, encoding);
+    assert.equal(res.headers["content-encoding"], undefined, encoding);
+    assert.equal(res.json().padding.length, 4096, encoding);
+  }
+});
+
+test("a compressed request body is not inflated: it is not JSON", async () => {
+  const res = await app.inject({
+    method: "POST",
+    url: `/api/verify/${TOKEN}`,
+    headers: { "content-type": "application/json", "content-encoding": "gzip" },
+    payload: gzipSync(JSON.stringify({ action: "reject" })),
+    remoteAddress: "10.9.0.3",
+  });
+  assert.equal(res.statusCode, 400);
+});
+
+test("a URL over 8,192 characters is a 414; a place read's 7,000 are not", async () => {
+  const long = await app.inject({ url: `/api/places?q=${"a".repeat(8192)}` });
+  assert.equal(long.statusCode, 414);
+  assert.equal(long.json().code, "uri_too_long");
+  const read = await app.inject({ url: `/api/health?x=${"a".repeat(7000)}` });
+  assert.equal(read.statusCode, 200);
+});
+
+test("the log names a route by its pattern; an unmatched path loses its query and its long segments", async () => {
+  const { loggedRoute } = await import("./server");
+  const req = (url: string, pattern?: string) =>
+    ({ is404: !pattern, url, routeOptions: { url: pattern } }) as unknown as FastifyRequest;
+  assert.equal(
+    loggedRoute(req(`/api/verify/${TOKEN}?utm=x`, "/api/verify/:token")),
+    "/api/verify/:token",
+  );
+  assert.equal(loggedRoute(req(`/api/verify/${TOKEN}/`)), "(no route) /api/verify/…/");
+  assert.equal(loggedRoute(req(`/api/Verify/${TOKEN}/x`)), "(no route) /api/Verify/…/x");
+  assert.equal(loggedRoute(req("/api/nope?token=secret&email=a%40b.fr")), "(no route) /api/nope");
+  assert.equal(loggedRoute(req("/api/nope%0a%7B%22level%22%3A50%7D")), "(no route) /api/…");
+  const long = loggedRoute(req(`/${"a/".repeat(4000)}`));
+  assert.equal(long.length, "(no route) ".length + 120);
+});
+
+test("a witness's link: 30 requests a minute per visitor, then 429 with Retry-After", async () => {
+  const ask = (remoteAddress: string, method: "GET" | "POST" = "GET") =>
+    app.inject({ method, url: `/api/verify/${TOKEN}`, remoteAddress, payload: undefined });
+  for (let i = 0; i < 30; i++) {
+    const res = await ask("10.9.1.1", i % 2 ? "POST" : "GET");
+    assert.notEqual(res.statusCode, 429, `request ${i + 1}`);
+  }
+  const refused = await ask("10.9.1.1");
+  assert.equal(refused.statusCode, 429);
+  assert.equal(refused.json().code, "too_many_requests");
+  const wait = Number(refused.headers["retry-after"]);
+  assert.ok(wait >= 1 && wait <= 60, `Retry-After ${wait}`);
+  // Another visitor is not counted with the first.
+  assert.notEqual((await ask("10.9.1.2")).statusCode, 429);
+});
+
+test("an audition by its id: 120 requests a minute per visitor; its testimony pages are not counted with it", async () => {
+  const url = "/api/auditions/11111111-2222-4333-8444-555555555555";
+  for (let i = 0; i < 120; i++) {
+    const res = await app.inject({ url, remoteAddress: "10.9.2.1" });
+    assert.notEqual(res.statusCode, 429, `request ${i + 1}`);
+  }
+  assert.equal((await app.inject({ url, remoteAddress: "10.9.2.1" })).statusCode, 429);
+  assert.equal(
+    (await app.inject({ method: "HEAD", url, remoteAddress: "10.9.2.1" })).statusCode,
+    429,
+  );
+  const pages = await app.inject({ url: `${url}/testimonies`, remoteAddress: "10.9.2.1" });
+  assert.notEqual(pages.statusCode, 429);
+});
+
+test("a socket's time running out: a request still being worked on is kept, an idle or answered one is closed", async () => {
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  const { port } = app.server.address() as { port: number };
+  const accepted: Socket[] = [];
+  app.server.on("connection", (socket) => accepted.push(socket));
+  const client = connect(port, "127.0.0.1");
+  let received = "";
+  let closed = false;
+  client.on("data", (chunk) => (received += chunk));
+  client.on("close", () => (closed = true));
+  client.write("GET /t/slow HTTP/1.1\r\nHost: api.test\r\n\r\n");
+  await sleep(100);
+
+  // Nothing sent yet, the handler at work: the socket's time running out changes nothing.
+  app.server.emit("timeout", accepted[0]);
+  await sleep(50);
+  assert.equal(closed, false);
+  answerSlow({ ok: true });
+  await sleep(100);
+  assert.match(received, /^HTTP\/1\.1 200/);
+  assert.match(received, /\{"ok":true\}$/);
+
+  // Answered: the same socket, with nothing more to do, is closed when its time runs out.
+  app.server.emit("timeout", accepted[0]);
+  await sleep(100);
+  assert.equal(closed, true);
 });

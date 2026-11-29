@@ -167,13 +167,26 @@ export interface FakeError {
   details?: string;
 }
 
-/** An unsigned HS256 token for this user id (GoTrue, faked, vouches for it: `users`). */
-export function fakeToken(sub: string): string {
+/**
+ * An unsigned HS256 session token for this user id (GoTrue, faked, vouches
+ * for it: `users`), with the claims Supabase Auth writes: this project's
+ * issuer, the audience, a session id, a password sign-in made now. `claims`
+ * adds to them or replaces them.
+ */
+export function fakeToken(sub: string, claims: Record<string, unknown> = {}): string {
   const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const now = Math.floor(Date.now() / 1000);
   return `${b64({ alg: "HS256", typ: "JWT" })}.${b64({
+    iss: `${SUPABASE_URL}/auth/v1`,
+    aud: "authenticated",
     sub,
     role: "authenticated",
-    exp: Math.floor(Date.now() / 1000) + 3600,
+    iat: now,
+    exp: now + 3600,
+    session_id: randomUUID(),
+    aal: "aal1",
+    amr: [{ method: "password", timestamp: now }],
+    ...claims,
   })}.${b64({ unsigned: true })}`;
 }
 
@@ -516,13 +529,27 @@ export function installFakes(fakes: { db?: FakeDb; ban?: FakeBan; geo?: FakeGeoA
   };
 }
 
-/** The environment the API's config reads, for a test against the fakes. */
+/** The secret a test's requests carry to come "through the site's proxy" (fakeEnv sets it in production). */
+export const PROXY_SECRET = "test-proxy-secret-".repeat(3);
+
+/**
+ * The environment the API's config reads, for a test against the fakes.
+ * With `APP_ENV: "production"` it also holds what production requires: the
+ * site's address, the proxy's secret (REQUIRE_PROXY is then on: requests
+ * carry `x-proxy-secret: PROXY_SECRET`) and emails that leave.
+ */
 export function fakeEnv(cacheDir: string, extra: Record<string, string> = {}): void {
+  const production = extra.APP_ENV === "production";
   Object.assign(process.env, {
     // A developer's apps/api/.env must not fill in what a test leaves unset.
     DOTENV_CONFIG_PATH: "/nonexistent",
     APP_ENV: "local",
-    EMAIL_MODE: "log",
+    EMAIL_MODE: production ? "live" : "log",
+    ...(production && {
+      WEB_ORIGIN: "https://site.test",
+      PUBLIC_APP_URL: "https://site.test",
+      PROXY_SECRET,
+    }),
     SUPABASE_URL,
     SUPABASE_ANON_KEY: "anon",
     SUPABASE_SERVICE_ROLE_KEY: "service",

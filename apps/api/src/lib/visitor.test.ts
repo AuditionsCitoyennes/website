@@ -7,6 +7,9 @@ import type { FastifyRequest } from "fastify";
 
 const SECRET = "s".repeat(40);
 Object.assign(process.env, {
+  // A developer's apps/api/.env must not fill in what the test leaves unset.
+  DOTENV_CONFIG_PATH: "/nonexistent",
+  APP_ENV: "local",
   SUPABASE_URL: "http://supabase.test",
   SUPABASE_ANON_KEY: "anon",
   PROXY_SECRET: SECRET,

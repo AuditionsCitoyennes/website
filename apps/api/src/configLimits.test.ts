@@ -48,7 +48,13 @@ test("RATE_LIMITS=relaxed on staging: ×100; normal: ×1", () => {
   const relaxed = boot({ APP_ENV: "staging", RATE_LIMITS: "relaxed" });
   assert.equal(relaxed.status, 0, relaxed.stderr);
   assert.match(relaxed.stdout, /factor 100/);
-  const normal = boot({ APP_ENV: "production" });
+  const normal = boot({
+    APP_ENV: "production",
+    EMAIL_MODE: "live",
+    WEB_ORIGIN: "https://site.test",
+    PUBLIC_APP_URL: "https://site.test",
+    PROXY_SECRET: "p".repeat(32),
+  });
   assert.equal(normal.status, 0, normal.stderr);
   assert.match(normal.stdout, /factor 1\b/);
 });
