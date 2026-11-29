@@ -1,0 +1,36 @@
+{
+  "$comment": "The triggers the migrations create on the tables of these schemas, each with the function it runs and the migration that creates it. db:check (step triggers) compares a database with this list, and the nightly Backup workflow compares production's schema dump with it (scripts/db-checks/triggerList.mjs). A migration that adds, renames or drops one of them changes this file too.",
+  "schemas": ["auth", "public"],
+  "triggers": [
+    {
+      "table": "auth.users",
+      "trigger": "profile_bound",
+      "function": "public.enforce_profile_bound",
+      "migration": "20261127100200_account_profile_bounds.sql"
+    },
+    {
+      "table": "public.testimonies",
+      "trigger": "drop_emptied_audition_on_delete",
+      "function": "public.drop_emptied_audition",
+      "migration": "20261021175021_baseline.sql"
+    },
+    {
+      "table": "public.testimonies",
+      "trigger": "testimonies_derive",
+      "function": "ac.testimonies_derive",
+      "migration": "20261026100000_testimony_derived.sql"
+    },
+    {
+      "table": "public.testimonies",
+      "trigger": "testimonies_write_guard",
+      "function": "public.testimonies_write_guard",
+      "migration": "20261127100800_testimony_write_guard.sql"
+    },
+    {
+      "table": "public.user_roles",
+      "trigger": "keep_one_super_admin",
+      "function": "public.keep_one_super_admin",
+      "migration": "20261127100400_roles_follow_accounts.sql"
+    }
+  ]
+}
