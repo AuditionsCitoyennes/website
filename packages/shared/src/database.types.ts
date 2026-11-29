@@ -222,27 +222,24 @@ export type Database = {
       };
       online_form_hits: {
         Row: {
+          bucket: string;
           created_at: string;
           id: number;
           network_key: string | null;
-          new_bucket: boolean;
-          stored: boolean;
           visitor_key: string;
         };
         Insert: {
+          bucket: string;
           created_at?: string;
           id?: never;
           network_key?: string | null;
-          new_bucket?: boolean;
-          stored?: boolean;
           visitor_key: string;
         };
         Update: {
+          bucket?: string;
           created_at?: string;
           id?: never;
           network_key?: string | null;
-          new_bucket?: boolean;
-          stored?: boolean;
           visitor_key?: string;
         };
         Relationships: [];
