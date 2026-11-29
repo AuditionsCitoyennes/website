@@ -1,14 +1,15 @@
 // The production site's build, read before it is deployed: it holds nothing
 // of the testing tools, of the Analyses, of staging or of a developer's
-// machine; search engines may index its pages; and the settings it was given
-// are baked in. .github/workflows/deploy-production.yml runs it on
+// machine, and no secret key; search engines may index its pages; and the
+// settings it was given are baked in. .github/workflows/deploy-production.yml runs it on
 // apps/web/dist, before the outline files are added:
 //
 //   node scripts/deploy/productionBundle.ts <dist> [--expect <VARIABLE>]...
 //
 // Each --expect names an environment variable whose value (a public build
 // setting: the Supabase URL, the Mapbox style…) must be in a script or the
-// page; an error names the variable, never its value. Exits 1 with one
+// page, and must not be a secret key; an error names the variable, never its
+// value. Exits 1 with one
 // `::error::` line per problem. No dependency: node runs it as it is.
 
 import { readdirSync, readFileSync } from "node:fs";
@@ -24,8 +25,9 @@ export interface BuiltFile {
 /** Text only the testing tools hold: the outbox, the testing options, the perf probes. */
 const TEST_TOOL_TEXT = ["Emails de test", "Options de test", "/api/outbox", "__acPerf"];
 
-/** Chunks only a build with the testing tools or the Analyses emits, by their name before the hash. */
-const TOOL_CHUNKS = [
+/** Chunks only a build with the testing tools or the Analyses emits, by their name before the
+ *  hash: the files apps/web loads them from on demand. */
+export const TOOL_CHUNKS = [
   "OutboxLauncher",
   "DevOptionsMenu",
   "DevHomeMapSwitch",
@@ -47,6 +49,33 @@ const LOCAL_ADDRESS = /(?:https?:)?\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+
 /** Local addresses a library holds as its own default, never used once the build gives one:
  *  Supabase Auth's client, whose URL the build sets (VITE_SUPABASE_URL). */
 const LIBRARY_LOCAL_DEFAULTS = new Set(["http://localhost:9999"]);
+
+/** A Supabase secret key (the prefix alone is in supabase-js, which tells keys apart by it), or a
+ *  legacy key whose token says it is the service role's. */
+const SECRET_KEY = /sb_secret_[A-Za-z0-9_-]{16,}/;
+const JWT = /eyJ[A-Za-z0-9_-]+\.(eyJ[A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+/g;
+
+function secretKeysIn(text: string): string[] {
+  const found = SECRET_KEY.test(text) ? ["sb_secret_…"] : [];
+  for (const [, payload] of text.matchAll(JWT)) {
+    try {
+      const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
+        role?: unknown;
+      } | null;
+      if (claims?.role === "service_role") {
+        found.push("a service_role token");
+        break;
+      }
+    } catch {
+      // Not a token after all.
+    }
+  }
+  return found;
+}
+
+/** A robots meta tag of the page that keeps it out of search engines with the word "none". */
+const ROBOTS_NONE =
+  /<meta\b(?=[^>]*\bname\s*=\s*["']?(?:robots|googlebot)\b)(?=[^>]*\bcontent\s*=\s*["']?[^"'>]*\bnone\b)[^>]*>/i;
 
 /** Files read as text; images and fonts are not. */
 const TEXT_FILE =
@@ -88,8 +117,12 @@ export function bundleProblems(
         .filter((address) => !LIBRARY_LOCAL_DEFAULTS.has(address)),
     );
     for (const address of local) problems.push(`${path}: a local address (${address})`);
+    for (const key of secretKeysIn(text)) problems.push(`${path}: a secret key (${key})`);
     if (isCode(path) && /noindex/i.test(text)) {
       problems.push(`${path}: "noindex", which keeps pages out of search engines`);
+    }
+    if (path.endsWith(".html") && ROBOTS_NONE.test(text)) {
+      problems.push(`${path}: a robots meta tag "none", which keeps pages out of search engines`);
     }
     if (
       path === "_headers" &&
@@ -110,7 +143,9 @@ export function bundleProblems(
   const code = files.filter((f) => isCode(f.path));
   for (const { name, value } of expected) {
     if (!value) problems.push(`${name} is empty: the build has no value for it`);
-    else if (!code.some((f) => f.text.includes(value))) {
+    else if (secretKeysIn(value).length > 0) {
+      problems.push(`${name} is a secret key: a build holds public values only`);
+    } else if (!code.some((f) => f.text.includes(value))) {
       problems.push(`${name}: its value is in no script and no page of the build`);
     }
   }
