@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { CONSENT_CERTIFIED_REQUIRED, type Testimony } from "@ac/shared";
-import { api, ApiError } from "@/shared/api/client";
+import { CONSENT_CERTIFIED_REQUIRED, type ManagedTestimony } from "@ac/shared";
+import { api, apiFetch, ApiError } from "@/shared/api/client";
 import { useToast } from "@/shared/ui/toast/useToast";
 import { useAuthStore } from "@/features/auth";
 import ModalDialog from "@/shared/ui/dialog/ModalDialog.vue";
@@ -10,7 +10,7 @@ import WitnessConsentCheck from "./WitnessConsentCheck.vue";
 
 const props = defineProps<{
   auditionId: string;
-  testimonies: Testimony[];
+  testimonies: ManagedTestimony[];
   /** An online audition: a testimony is published only once validated by email. */
   online?: boolean;
   /**
@@ -33,24 +33,29 @@ const loading = ref(false);
 const analyzing = ref(new Set<string>());
 const addDialogOpen = ref(false);
 const editDialogOpen = ref(false);
-const editingTestimony = ref<Testimony | null>(null);
+const editingTestimony = ref<ManagedTestimony | null>(null);
 const newTestimony = ref({ person_name: "", person_info: "", content: "", email: "" });
 /** The volunteer certifies that the witness agreed. */
 const certified = ref(false);
 const addForm = ref<HTMLElement | null>(null);
+// The new testimony's Idempotency-Key, kept until it is added: sent again (a
+// retry after a lost answer), it is not added twice.
+let addKey = crypto.randomUUID();
+// Set: several emails can be on their way at once.
+const resending = ref(new Set<string>());
 
-const isVerified = (t: Testimony) => t.verification_status === "verified";
-const isMine = (t: Testimony) => t.created_by === auth.user?.id;
+const isVerified = (t: ManagedTestimony) => t.verification_status === "verified";
+const isMine = (t: ManagedTestimony) => t.created_by === auth.user?.id;
 
 // Once its witness has verified it, a testimony is theirs: nobody edits it any
 // more, super admins included (the API refuses it too).
-function canEdit(t: Testimony): boolean {
+function canEdit(t: ManagedTestimony): boolean {
   return !isVerified(t) && (auth.isSuperAdmin || isMine(t));
 }
 
 // Removing one stays possible (a witness may ask for it): for a super admin
 // always, for its author as long as it is not verified.
-function canDelete(t: Testimony): boolean {
+function canDelete(t: ManagedTestimony): boolean {
   return auth.isSuperAdmin || (isMine(t) && !isVerified(t));
 }
 
@@ -88,21 +93,27 @@ async function handleAdd() {
 
   loading.value = true;
   try {
-    const result = await api.post<{ emailSent: boolean; emailError: string | null }>(
+    const result = await apiFetch<{ emailSent: boolean; emailError: string | null }>(
       "/api/testimonies",
       {
-        audition_id: props.auditionId,
-        person_name: newTestimony.value.person_name,
-        person_info: newTestimony.value.person_info || null,
-        content: newTestimony.value.content,
-        email: newTestimony.value.email || null,
-        consent_certified: true,
+        method: "POST",
+        auth: true,
+        headers: { "Idempotency-Key": addKey },
+        body: JSON.stringify({
+          audition_id: props.auditionId,
+          person_name: newTestimony.value.person_name,
+          person_info: newTestimony.value.person_info || null,
+          content: newTestimony.value.content,
+          email: newTestimony.value.email || null,
+          consent_certified: true,
+        }),
       },
     );
     if (newTestimony.value.email && !result.emailSent) {
       toast({
         title: "Attention",
-        description: "Témoignage ajouté mais l'email de vérification n'a pas pu être envoyé",
+        description:
+          "Témoignage ajouté mais l'email de vérification n'a pas pu être envoyé : renvoyez-le depuis la liste",
         variant: "destructive",
       });
     } else if (newTestimony.value.email) {
@@ -110,9 +121,43 @@ async function handleAdd() {
     } else {
       toast({ title: "Succès!", description: "Témoignage ajouté" });
     }
-    newTestimony.value = { person_name: "", person_info: "", content: "", email: "" };
-    certified.value = false;
-    addDialogOpen.value = false;
+    added();
+  } catch (e) {
+    // Sent before, and added then (its answer was lost): it is in the list.
+    if (e instanceof ApiError && e.code === "already_created") {
+      toast({ title: "Témoignage déjà ajouté", description: "Il figure dans la liste." });
+      added();
+      return;
+    }
+    toast({
+      title: "Erreur",
+      description: e instanceof ApiError ? e.message : "Une erreur est survenue",
+      variant: "destructive",
+    });
+  } finally {
+    loading.value = false;
+  }
+}
+
+/** The testimony is added: the form starts afresh, the list is read again. */
+function added() {
+  addKey = crypto.randomUUID();
+  newTestimony.value = { person_name: "", person_info: "", content: "", email: "" };
+  certified.value = false;
+  addDialogOpen.value = false;
+  emit("update");
+}
+
+// Its witness's verification email, sent again: by its author or a super
+// admin (who may edit it), while it waits for the witness.
+const canResend = (t: ManagedTestimony) =>
+  canEdit(t) && t.verification_status === "pending" && !!t.email;
+
+async function handleResend(t: ManagedTestimony) {
+  resending.value.add(t.id);
+  try {
+    await api.post(`/api/testimonies/${t.id}/resend-verification`);
+    toast({ title: "Succès!", description: "Email de vérification envoyé" });
     emit("update");
   } catch (e) {
     toast({
@@ -121,7 +166,7 @@ async function handleAdd() {
       variant: "destructive",
     });
   } finally {
-    loading.value = false;
+    resending.value.delete(t.id);
   }
 }
 
@@ -156,12 +201,12 @@ async function handleDelete(id: string) {
   }
 }
 
-function openEdit(t: Testimony) {
+function openEdit(t: ManagedTestimony) {
   editingTestimony.value = t;
   editDialogOpen.value = true;
 }
 
-async function handleAnalyze(t: Testimony) {
+async function handleAnalyze(t: ManagedTestimony) {
   analyzing.value.add(t.id);
   try {
     const { topics } = await api.post<{ topics: string[] }>(`/api/testimonies/${t.id}/analyze`);
@@ -284,6 +329,12 @@ async function handleAnalyze(t: Testimony) {
                 >Non publié</span
               >
               <span
+                v-if="t.email_unsent"
+                class="chip chip--unsent"
+                title="Aucun email de vérification n'a pu partir vers cette adresse"
+                >Email non envoyé</span
+              >
+              <span
                 v-if="auth.isSuperAdmin && (!t.topics || t.topics.length === 0)"
                 class="chip chip--red"
               >
@@ -324,6 +375,16 @@ async function handleAnalyze(t: Testimony) {
           </div>
         </header>
         <p class="t-content">{{ t.content }}</p>
+        <button
+          v-if="canResend(t)"
+          type="button"
+          class="ac-btn ac-btn--outline ac-btn--sm t-resend"
+          :disabled="resending.has(t.id)"
+          @click="handleResend(t)"
+        >
+          <span v-if="resending.has(t.id)" class="spinner"></span>
+          Renvoyer l'email
+        </button>
         <div v-if="t.topics && t.topics.length > 0" class="t-topics">
           <span v-for="topic in t.topics" :key="topic" class="chip">{{ topic }}</span>
         </div>
@@ -433,6 +494,17 @@ async function handleAnalyze(t: Testimony) {
   overflow: hidden;
   margin-bottom: 0.6rem;
   white-space: pre-line;
+}
+
+/* "Its witness never got the email": in the site's violet, not an alarm. */
+.chip--unsent {
+  background: hsl(var(--primary) / 0.12);
+  color: hsl(var(--primary));
+  border-color: hsl(var(--primary) / 0.3);
+}
+
+.t-resend {
+  margin-bottom: 0.6rem;
 }
 
 .t-topics {

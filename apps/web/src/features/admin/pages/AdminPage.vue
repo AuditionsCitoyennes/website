@@ -13,6 +13,7 @@ import PendingRegistrations from "../registrations/PendingRegistrations.vue";
 import RoleManagement from "../registrations/RoleManagement.vue";
 import AuditLogTable from "../audit-log/AuditLogTable.vue";
 import AuditionAdminList from "../auditions/AuditionAdminList.vue";
+import RecentOnlineTestimonies from "../moderation/RecentOnlineTestimonies.vue";
 
 const router = useRouter();
 const auth = useAuthStore();
@@ -32,6 +33,9 @@ watch(createAudition.createdCount, () => {
   auditionListRef.value?.refresh();
   auditLogRef.value?.refresh();
 });
+
+// An account holding either role is approved: the super admin role alone opens the page too.
+const approved = computed(() => auth.isAdmin || auth.isSuperAdmin);
 
 async function handleSignOut() {
   await auth.signOut();
@@ -116,7 +120,7 @@ function onProfileComplete() {
       <span v-else-if="auth.isAdmin" class="chip chip--green">Admin</span>
       <!-- Someone still waiting for approval signs out from their card below. -->
       <button
-        v-if="auth.isAdmin"
+        v-if="approved"
         type="button"
         class="ac-btn ac-btn--outline sign-out"
         @click="handleSignOut"
@@ -126,7 +130,7 @@ function onProfileComplete() {
     </header>
 
     <!-- Awaiting approval -->
-    <PendingApprovalCard v-if="!auth.isAdmin" />
+    <PendingApprovalCard v-if="!approved" />
 
     <template v-else>
       <nav
@@ -170,6 +174,9 @@ function onProfileComplete() {
           >
             + Nouvelle audition
           </button>
+
+          <!-- What the online form published lately: for super admins to look over. -->
+          <RecentOnlineTestimonies v-if="auth.isSuperAdmin" @deleted="auditionListRef?.refresh()" />
 
           <AuditionAdminList ref="auditionListRef" />
         </template>
