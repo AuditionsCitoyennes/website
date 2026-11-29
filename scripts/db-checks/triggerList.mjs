@@ -2,16 +2,19 @@
 // (triggers.json): which ones are on the tables of its schemas, which
 // function each runs, and whether it fires as created.
 //
-// Two readers share the comparison: db:check's step `triggers` reads the
-// catalog of a local database (triggers.ts), and the nightly Backup workflow
-// runs this file on production's schema dumps, with the Node.js of the runner
-// and nothing installed (plain JavaScript, no dependency):
+// One catalog query and one comparison, two readers: db:check's step
+// `triggers` runs the query on a local database (triggers.ts), and the nightly
+// Backup workflow runs it on production with the runner's psql, then this file
+// with the runner's Node.js and nothing installed (plain JavaScript, no
+// dependency):
 //
-//   node scripts/db-checks/triggerList.mjs auth.sql public.sql
+//   node scripts/db-checks/triggerList.mjs --query > query.sql
+//   psql "$DB_URL" -X -q -A -t -v ON_ERROR_STOP=1 -f query.sql > found.json
+//   node scripts/db-checks/triggerList.mjs found.json
 //
-// A dump is the output of `pg_dump --schema-only` (or `supabase db dump`),
-// identifiers quoted or not. Every schema of the list must have tables in the
-// dumps given, so that a dump that came out short fails instead of passing.
+// The catalog gives each trigger's name, table and function as Postgres stores
+// them: no SQL text is read, so nothing in a definition (a WHEN clause, a
+// function body, a quoted name) can hide a trigger or change what it reads as.
 
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -21,6 +24,7 @@ import { pathToFileURL } from "node:url";
  * @typedef {{ $comment?: string, schemas: string[], triggers: DeclaredTrigger[] }} TriggerList
  * @typedef {{ table: string, trigger: string, function: string, enabled: string }} FoundTrigger
  *   `enabled` as pg_trigger.tgenabled: O as created, D disabled, R replica only, A always.
+ * @typedef {{ triggers: FoundTrigger[], schemasWithTables: string[] }} Catalog
  */
 
 /** @returns {TriggerList} */
@@ -28,54 +32,70 @@ export function readTriggerList(file = new URL("./triggers.json", import.meta.ur
   return JSON.parse(readFileSync(file, "utf8"));
 }
 
-// An identifier as pg_dump writes it: quoted ("" inside stands for "), or bare.
-const IDENT = String.raw`(?:"(?:[^"]|"")+"|[A-Za-z_\u0080-￿][A-Za-z0-9_$\u0080-￿]*)`;
-const QUALIFIED = `${IDENT}(?:\\.${IDENT})?`;
-
-/** "schema.name" as Postgres stores it: quotes removed, bare names folded to lower case. */
-function unquote(qualified) {
-  const parts = [];
-  for (const m of qualified.matchAll(/"((?:[^"]|"")+)"|([^."]+)/g)) {
-    parts.push(m[1] !== undefined ? m[1].replaceAll('""', '"') : m[2].toLowerCase());
-  }
-  return parts.join(".");
-}
-
-const CREATE_TRIGGER = new RegExp(
-  String.raw`^CREATE (?:OR REPLACE )?(?:CONSTRAINT )?TRIGGER (${IDENT}) (?:"(?:[^"]|"")*"|[^;"])*? ON (${QUALIFIED}) [\s\S]*?EXECUTE (?:FUNCTION|PROCEDURE) (${QUALIFIED})\(`,
-  "gm",
-);
-const ALTER_TRIGGER = new RegExp(
-  String.raw`^ALTER (?:FOREIGN )?TABLE (?:ONLY )?(${QUALIFIED}) (DISABLE|ENABLE ALWAYS|ENABLE REPLICA|ENABLE) TRIGGER (${IDENT});`,
-  "gm",
-);
-const CREATE_TABLE = new RegExp(
-  String.raw`^CREATE (?:UNLOGGED )?TABLE (?:IF NOT EXISTS )?(${QUALIFIED})`,
-  "gm",
-);
-const STATE = { DISABLE: "D", "ENABLE ALWAYS": "A", "ENABLE REPLICA": "R", ENABLE: "O" };
+/** @param {string} s */
+const lit = (s) => `'${s.replaceAll("'", "''")}'`;
 
 /**
- * The triggers a schema dump creates, and the tables it creates.
- * @param {string} sql
- * @returns {{ triggers: FoundTrigger[], tables: string[] }}
+ * The catalog query: one line of JSON, a {@link Catalog}. The triggers on the
+ * tables (and views) of the schemas, internal ones (foreign keys) and the
+ * clones a partition gets from its parent left out, as pg_dump leaves them
+ * out; and which of the schemas hold a table, so that a database that is not
+ * the one expected fails instead of passing. Read only, bounded in time.
+ * @param {string[]} schemas
  */
-export function triggersInDump(sql) {
-  // pg_dump's comments name the objects that follow ("-- Name: users x; Type:
-  // TRIGGER"): blanked, so that only statements count.
-  const text = sql.replace(/^--.*$/gm, "");
-  /** @type {Map<string, FoundTrigger>} */
-  const found = new Map();
-  for (const m of text.matchAll(CREATE_TRIGGER)) {
-    const t = { table: unquote(m[2]), trigger: unquote(m[1]), function: unquote(m[3]) };
-    found.set(`${t.table} ${t.trigger}`, { ...t, enabled: "O" });
+export function triggerQuery(schemas) {
+  const names = `array[${schemas.map(lit).join(", ")}]::text[]`;
+  return `begin transaction read only;
+set local statement_timeout = '30s';
+set local search_path = '';
+select pg_catalog.jsonb_build_object(
+  'triggers', (
+    select coalesce(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
+             'table', n.nspname || '.' || c.relname,
+             'trigger', t.tgname,
+             'function', fn.nspname || '.' || p.proname,
+             'enabled', t.tgenabled::text) order by n.nspname, c.relname, t.tgname), '[]'::jsonb)
+      from pg_catalog.pg_trigger t
+      join pg_catalog.pg_class c on c.oid = t.tgrelid
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      join pg_catalog.pg_proc p on p.oid = t.tgfoid
+      join pg_catalog.pg_namespace fn on fn.oid = p.pronamespace
+     where not t.tgisinternal and t.tgparentid = 0
+       and n.nspname = any (${names})),
+  'schemasWithTables', (
+    select coalesce(pg_catalog.jsonb_agg(distinct n.nspname), '[]'::jsonb)
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+     where c.relkind in ('r', 'p')
+       and n.nspname = any (${names})));
+rollback;
+`;
+}
+
+/**
+ * The query's output, checked for shape.
+ * @param {string} text
+ * @returns {Catalog}
+ */
+export function parseCatalog(text) {
+  const lines = text.split("\n").filter((l) => l.trim() !== "");
+  if (lines.length !== 1) throw new Error(`expected one line of JSON, got ${lines.length}`);
+  const value = JSON.parse(lines[0]);
+  const isStrings = (a) => Array.isArray(a) && a.every((s) => typeof s === "string");
+  const isTrigger = (t) =>
+    t !== null &&
+    typeof t === "object" &&
+    ["table", "trigger", "function", "enabled"].every((k) => typeof t[k] === "string");
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    !Array.isArray(value.triggers) ||
+    !value.triggers.every(isTrigger) ||
+    !isStrings(value.schemasWithTables)
+  ) {
+    throw new Error("not the output of the catalog query");
   }
-  for (const m of text.matchAll(ALTER_TRIGGER)) {
-    const t = found.get(`${unquote(m[1])} ${unquote(m[3])}`);
-    if (t) t.enabled = STATE[m[2]];
-  }
-  const tables = [...new Set([...text.matchAll(CREATE_TABLE)].map((m) => unquote(m[1])))];
-  return { triggers: [...found.values()], tables };
+  return value;
 }
 
 const NOT_AS_CREATED = {
@@ -126,30 +146,28 @@ export function compareTriggers(list, found) {
 }
 
 /**
- * Compares the dumps with the list; returns the exit code.
- * @param {string[]} files
+ * Compares the catalog query's output with the list; returns the exit code.
+ * @param {string} text
  */
-export function checkDumps(files, list = readTriggerList(), log = console) {
-  if (files.length === 0) {
-    log.error("Usage: node scripts/db-checks/triggerList.mjs <schema dump>...");
-    return 2;
-  }
-  const triggers = [];
-  const tables = new Set();
-  for (const file of files) {
-    const dump = triggersInDump(readFileSync(file, "utf8"));
-    triggers.push(...dump.triggers);
-    for (const t of dump.tables) tables.add(t);
-  }
+export function checkCatalog(text, list = readTriggerList(), log = console) {
   const schemas = list.schemas.join(", ");
   const annotate = process.env.GITHUB_ACTIONS === "true" ? "::error::" : "";
-  const short = list.schemas.filter((s) => ![...tables].some((t) => t.startsWith(`${s}.`)));
-  if (short.length) {
-    for (const s of short) log.error(`${annotate}the dumps create no table of schema ${s}`);
-    log.error(`Not a schema dump of each of ${schemas}: nothing compared.`);
+  /** @type {Catalog} */
+  let catalog;
+  try {
+    catalog = parseCatalog(text);
+  } catch (e) {
+    log.error(`${annotate}the catalog query's output does not read: ${e.message}`);
+    log.error("Nothing compared.");
     return 1;
   }
-  const errors = compareTriggers(list, triggers);
+  const short = list.schemas.filter((s) => !catalog.schemasWithTables.includes(s));
+  if (short.length) {
+    for (const s of short) log.error(`${annotate}the database has no table in schema ${s}`);
+    log.error(`Not the database of the list: nothing compared.`);
+    return 1;
+  }
+  const errors = compareTriggers(list, catalog.triggers);
   if (errors.length === 0) {
     log.log(
       `The triggers on the tables of ${schemas} are the ${list.triggers.length} the migrations create.`,
@@ -164,6 +182,30 @@ export function checkDumps(files, list = readTriggerList(), log = console) {
   return 1;
 }
 
+/**
+ * The command line: `--query` prints the catalog query, a file name compares
+ * that file (the query's output) with the list. Returns the exit code.
+ * @param {string[]} args
+ */
+export function main(args, list = readTriggerList(), log = console, write = process.stdout) {
+  if (args.length === 1 && args[0] === "--query") {
+    write.write(triggerQuery(list.schemas));
+    return 0;
+  }
+  if (args.length === 1 && !args[0].startsWith("-")) {
+    let text;
+    try {
+      text = readFileSync(args[0], "utf8");
+    } catch (e) {
+      log.error(`cannot read ${args[0]}: ${e.message}`);
+      return 1;
+    }
+    return checkCatalog(text, list, log);
+  }
+  log.error("Usage: node scripts/db-checks/triggerList.mjs --query | <query output file>");
+  return 2;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  process.exitCode = checkDumps(process.argv.slice(2));
+  process.exitCode = main(process.argv.slice(2));
 }

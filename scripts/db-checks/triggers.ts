@@ -10,34 +10,19 @@
 // exist and name the trigger.
 
 import { existsSync, readFileSync } from "node:fs";
-import { lit, sqlJson } from "./psql";
-import { compareTriggers, readTriggerList, type FoundTrigger } from "./triggerList.mjs";
+import { runSql } from "./psql";
+import { compareTriggers, parseCatalog, readTriggerList, triggerQuery } from "./triggerList.mjs";
 
 const MIGRATIONS = new URL("../../supabase/migrations/", import.meta.url);
 
-/** The triggers on the tables of the schemas, as the catalog has them. Internal
- *  ones (foreign keys) and the clones a partition gets from its parent are left
- *  out, as pg_dump leaves them out. */
-export function triggersInDatabase(schemas: string[]): FoundTrigger[] {
-  const [found] = sqlJson<FoundTrigger[]>(`
-select coalesce(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_object(
-         'table', n.nspname || '.' || c.relname,
-         'trigger', t.tgname,
-         'function', fn.nspname || '.' || p.proname,
-         'enabled', t.tgenabled::text) order by n.nspname, c.relname, t.tgname), '[]'::jsonb)
-  from pg_catalog.pg_trigger t
-  join pg_catalog.pg_class c on c.oid = t.tgrelid
-  join pg_catalog.pg_namespace n on n.oid = c.relnamespace
-  join pg_catalog.pg_proc p on p.oid = t.tgfoid
-  join pg_catalog.pg_namespace fn on fn.oid = p.pronamespace
- where not t.tgisinternal and t.tgparentid = 0
-   and n.nspname = any (array[${schemas.map(lit).join(", ")}]::text[]);`);
-  return found;
-}
-
 export function checkTriggers(): string[] {
   const list = readTriggerList();
-  const errors = compareTriggers(list, triggersInDatabase(list.schemas));
+  // The same query as the nightly check of production (triggerList.mjs).
+  const catalog = parseCatalog(runSql(triggerQuery(list.schemas)));
+  const errors = compareTriggers(list, catalog.triggers);
+  for (const s of list.schemas) {
+    if (!catalog.schemasWithTables.includes(s)) errors.push(`no table in schema ${s}`);
+  }
   for (const t of list.triggers) {
     if (!t.migration) {
       errors.push(`triggers.json: ${t.trigger} on ${t.table} names no migration`);

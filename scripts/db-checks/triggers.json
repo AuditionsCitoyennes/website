@@ -1,5 +1,5 @@
 {
-  "$comment": "The triggers the migrations create on the tables of these schemas, each with the function it runs and the migration that creates it. db:check (step triggers) compares a database with this list, and the nightly Backup workflow compares production's schema dump with it (scripts/db-checks/triggerList.mjs). A migration that adds, renames or drops one of them changes this file too.",
+  "$comment": "The triggers the migrations create on the tables of these schemas, each with the function it runs and the migration that creates it. db:check (step triggers) compares a database with this list, and the nightly Backup workflow compares production's catalog with it (scripts/db-checks/triggerList.mjs). A migration that adds, renames or drops one of them changes this file too.",
   "schemas": ["auth", "public"],
   "triggers": [
     {

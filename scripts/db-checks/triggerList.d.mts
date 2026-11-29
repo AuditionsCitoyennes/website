@@ -25,14 +25,29 @@ export interface FoundTrigger {
   enabled: string;
 }
 
+export interface Catalog {
+  triggers: FoundTrigger[];
+  /** The schemas of the list that hold at least one table. */
+  schemasWithTables: string[];
+}
+
 export function readTriggerList(file?: URL | string): TriggerList;
 
-export function triggersInDump(sql: string): { triggers: FoundTrigger[]; tables: string[] };
+export function triggerQuery(schemas: string[]): string;
+
+export function parseCatalog(text: string): Catalog;
 
 export function compareTriggers(list: TriggerList, found: FoundTrigger[]): string[];
 
-export function checkDumps(
-  files: string[],
+export function checkCatalog(
+  text: string,
   list?: TriggerList,
   log?: Pick<Console, "log" | "error">,
+): number;
+
+export function main(
+  args: string[],
+  list?: TriggerList,
+  log?: Pick<Console, "log" | "error">,
+  write?: { write(s: string): unknown },
 ): number;

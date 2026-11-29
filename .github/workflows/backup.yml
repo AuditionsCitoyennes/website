@@ -16,7 +16,7 @@ name: Backup
 #
 # Once the backup is uploaded, a schema check: the triggers on the tables of
 # schemas auth and public must be the ones the migrations create
-# (scripts/db-checks/triggers.json). It fails the run on its own step, after
+# (scripts/db-checks/triggers.json). It fails the run on its own steps, after
 # the backup is kept.
 #
 # No action from another repository and no cache run in this job: the tools
@@ -151,43 +151,57 @@ jobs:
           curl -sS --fail --retry 3 --max-time 15 -o /dev/null --config - <<<"url = \"$PING_URL\"" ||
             echo "::warning::the backup is uploaded, but the monitor could not be told"
 
-      # Last, once the backup is uploaded and the monitor told: a failure here
-      # is the schema check's, the night's backup stands. The triggers on the
-      # tables of schemas auth and public must be the ones the migrations
-      # create, as scripts/db-checks/triggers.json lists them at the commit
-      # this run is on (db:check holds the migrations to the same list). The
-      # backup's schema.sql leaves schema auth out, so each schema is dumped
-      # again, schema only (no row), and triggerList.mjs compares the two dumps
-      # with the list, with the runner's Node.js and nothing installed. The two
-      # files are fetched from the public repository by git, at that commit,
-      # with no token and no action. The log names a trigger that differs and
-      # holds nothing else of the dumps.
-      - name: "Schema check: the triggers on auth and public tables are the migrations' own"
+      # Last, once the backup is uploaded and the monitor told: the schema
+      # check, three steps whose failure is the check's, the night's backup
+      # standing. The triggers on the tables of schemas auth and public must be
+      # the ones the migrations create, as scripts/db-checks/triggers.json lists
+      # them at the commit this run is on (db:check holds the migrations to the
+      # same list). The query reads the catalog, never SQL text, and only the
+      # middle step holds the secret. The log names a trigger that differs and
+      # holds nothing else of the database.
+      #
+      # The list and its script are fetched from the public repository by
+      # git, at that commit, with no token and no action; the script (the
+      # runner's Node.js, nothing installed) prints the catalog query.
+      - name: "Schema check: fetch the trigger list"
         env:
-          DB_URL: ${{ secrets.PROD_DB_URL }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
           SHA: ${{ github.sha }}
         run: |
-          set -o pipefail
           mkdir "$RUNNER_TEMP/schema-check"
           cd "$RUNNER_TEMP/schema-check"
           git init -q
           git remote add origin "$REPO_URL"
-          git fetch -q --depth 1 --no-tags --filter=blob:none origin "$SHA"
-          git checkout -q FETCH_HEAD -- scripts/db-checks/triggers.json scripts/db-checks/triggerList.mjs
-          dump() {
-            supabase db dump --db-url "$DB_URL" --dry-run --schema "$1" | bash > "$1.sql"
-          }
-          for schema in auth public; do
-            for attempt in 1 2 3; do
-              dump "$schema" && break
-              if [ "$attempt" -eq 3 ]; then
-                echo "::error::the schema-only dump of $schema failed three times: nothing compared"
-                exit 1
-              fi
-              echo "::warning::attempt $attempt failed, retrying"
-              sleep $((attempt * 30))
-            done
+          for attempt in 1 2 3; do
+            git fetch -q --depth 1 --no-tags --filter=blob:none origin "$SHA" && break
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::could not fetch triggers.json and triggerList.mjs at $SHA: nothing compared"
+              exit 1
+            fi
+            echo "::warning::attempt $attempt failed, retrying"
+            sleep $((attempt * 30))
           done
+          git checkout -q FETCH_HEAD -- scripts/db-checks/triggers.json scripts/db-checks/triggerList.mjs
           node --version
-          node scripts/db-checks/triggerList.mjs auth.sql public.sql
+          node scripts/db-checks/triggerList.mjs --query > query.sql
+
+      # One read-only catalog query, with the runner's psql 17: one line of
+      # JSON, the triggers' table, name and function, read by the next step.
+      - name: "Schema check: read the triggers of production"
+        working-directory: ${{ runner.temp }}/schema-check
+        env:
+          DB_URL: ${{ secrets.PROD_DB_URL }}
+        run: |
+          for attempt in 1 2 3; do
+            psql "$DB_URL" -X -q -A -t -v ON_ERROR_STOP=1 -f query.sql > found.json && break
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::the catalog query failed three times: nothing compared"
+              exit 1
+            fi
+            echo "::warning::attempt $attempt failed, retrying"
+            sleep $((attempt * 30))
+          done
+
+      - name: "Schema check: the triggers on auth and public tables are the migrations' own"
+        working-directory: ${{ runner.temp }}/schema-check
+        run: node scripts/db-checks/triggerList.mjs found.json
