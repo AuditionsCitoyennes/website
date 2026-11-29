@@ -174,8 +174,10 @@ jobs:
             exit 1
           fi
 
-      # Grant guard (scripts/db-checks/allowlist.json), the read RPCs (the
-      # service role's alone, bounded at 5 s), the derived testimony
+      # Grant guard (scripts/db-checks/allowlist.json), the triggers on the
+      # auth and public tables against scripts/db-checks/triggers.json (both
+      # ways: the nightly Backup holds production to the same list), the read
+      # RPCs (the service role's alone, bounded at 5 s), the derived testimony
       # columns against @ac/shared over the seed and an edge corpus, writes
       # shaped like the old app's (as authenticated and anon), rolled back,
       # place paths against geo_units, the seed's places against its
