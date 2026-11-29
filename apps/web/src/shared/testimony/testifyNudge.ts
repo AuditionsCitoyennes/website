@@ -4,10 +4,11 @@
 // for a week — the API's own pace, « un témoignage par semaine et par
 // adresse ».
 //
-// The only record is the date of the last testimony, kept on this device
-// (localStorage "ac-last-testimony", an ISO date): nothing is sent anywhere,
-// nothing ties it to an email or an account. Blocked storage (a private
-// window) keeps the date for the page alone.
+// The only record is the day the invitation comes back, kept on this device
+// (localStorage "ac-last-testimony", a date such as "2026-11-26", removed once
+// it has passed): nothing is sent anywhere, nothing ties it to an email, an
+// account or the time of a testimony. Blocked storage (a private window)
+// keeps it for the page alone.
 //
 // The invitation is a soft violet glow around the button, breathing three
 // times after the page shows, then still (AppHeader.vue). The animation moves
@@ -20,7 +21,7 @@
 
 import { ref } from "vue";
 
-/** The device's record: the date of its last testimony. */
+/** The device's record: the day its invitation comes back. */
 export const LAST_TESTIMONY_KEY = "ac-last-testimony";
 
 /** How long the button stays calm after a testimony. */
@@ -29,20 +30,51 @@ export const CALM_MS = 7 * 24 * 60 * 60 * 1000;
 /** A record further ahead than this is a clock that was wrong: read as none. */
 const FUTURE_SLACK_MS = 24 * 60 * 60 * 1000;
 
-/** A kept date (ISO), in ms; anything else is null. */
-export function parseLastTestimony(raw: string | null): number | null {
-  if (!raw) return null;
-  const at = Date.parse(raw);
-  return Number.isFinite(at) ? at : null;
+/** The record written for a testimony at `now`: the local day a week later. */
+export function calmUntilDay(now: number): string {
+  const d = new Date(now + CALM_MS);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-/** The record of this device, null when there is none (or no storage). */
-export function storedLastTestimony(): number | null {
+/** A kept day ("YYYY-MM-DD"), as the local midnight it starts at, in ms;
+ *  anything else is null. */
+export function parseCalmUntil(raw: string | null): number | null {
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw ?? "");
+  if (!day) return null;
+  const [y, m, d] = [Number(day[1]), Number(day[2]) - 1, Number(day[3])];
+  const at = new Date(y, m, d);
+  return at.getFullYear() === y && at.getMonth() === m && at.getDate() === d ? at.getTime() : null;
+}
+
+function forget() {
   try {
-    return parseLastTestimony(localStorage.getItem(LAST_TESTIMONY_KEY));
+    localStorage.removeItem(LAST_TESTIMONY_KEY);
+  } catch {
+    /* storage blocked: there is nothing kept either */
+  }
+}
+
+/**
+ * The record of this device, as the time of its last testimony the header
+ * reads (the day it comes back, a week earlier: never an instant); null when
+ * there is none (or no storage). A record that has passed, or that cannot be
+ * one, is removed.
+ */
+export function storedLastTestimony(now: number = Date.now()): number | null {
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(LAST_TESTIMONY_KEY);
   } catch {
     return null;
   }
+  if (raw === null) return null;
+  const until = parseCalmUntil(raw);
+  if (until === null || until <= now || until > now + CALM_MS + FUTURE_SLACK_MS) {
+    forget();
+    return null;
+  }
+  return until - CALM_MS;
 }
 
 /** Whether the invitation shows: the last testimony (ms, or null), and now
@@ -60,7 +92,7 @@ function store(key: string, value: string) {
   }
 }
 
-/** The date of the last testimony from this device (ms), or null. */
+/** The last testimony from this device, as storedLastTestimony() reads it (ms), or null. */
 export const lastTestimonyAt = ref<number | null>(storedLastTestimony());
 
 // Another tab of this site sent one: this one calms down too.
@@ -71,16 +103,9 @@ if (typeof window !== "undefined") {
   });
 }
 
-/** The API's refusal of a second testimony within the week from one address
- *  (apps/api/src/modules/online-testimonies/routes.ts, "weeklyQuota": a 429
- *  whose message names the week). Told apart from the other 429, « momentanément
- *  saturé », by its words: the API gives no code of its own. */
-export function isWeeklyQuotaRefusal(status: number, message: string): boolean {
-  return status === 429 && /par semaine/.test(message);
-}
-
 /** A testimony was sent (or validated) from this device: kept, the button calm. */
 export function noteTestimony(now: number = Date.now()) {
-  lastTestimonyAt.value = now;
-  store(LAST_TESTIMONY_KEY, new Date(now).toISOString());
+  const day = calmUntilDay(now);
+  lastTestimonyAt.value = parseCalmUntil(day)! - CALM_MS;
+  store(LAST_TESTIMONY_KEY, day);
 }

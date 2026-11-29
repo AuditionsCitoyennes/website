@@ -109,7 +109,7 @@ test("an email sent by a request is kept, tagged with the browser that sent it",
   const [row] = inserted;
   assert.equal(row.source, "api");
   assert.deepEqual(row.recipients, ["temoin@exemple.fr"]);
-  assert.equal(row.subject, "Validez votre témoignage");
+  assert.equal(row.subject, "Validez votre témoignage – Auditions Citoyennes");
   assert.equal(row.viewer, VIEWER);
   assert.equal(row.user_id, SENDER);
   assert.match(row.body_html ?? "", /\/verifier\/11111111-2222-4333-8444-555555555555/);
