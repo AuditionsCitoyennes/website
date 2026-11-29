@@ -15,7 +15,9 @@
 //   whoever writes; a signed-in account sets none of them;
 // - testimonies copied out and loaded back come back identical;
 // - the online form's function with the arguments of each API build, its
-//   weekly rule in both modes and each of its limits;
+//   weekly rule in both modes and each of its limits; the day a town hall's
+//   audition is stored with; the same refusals whether the address typed was
+//   free or already used this week;
 // - what is kept past its period is removed by purge_expired, and only that.
 
 import { randomUUID } from "node:crypto";
@@ -180,7 +182,13 @@ rollback;`);
     errors.push(`a failing helper should leave NULLs and derive_version -1: ${JSON.stringify(f)}`);
   }
   errors.push(...checkLongWrite());
-  errors.push(...checkTimes(), ...checkRestore(), ...checkOnlineForm(), ...checkRetention());
+  errors.push(
+    ...checkTimes(),
+    ...checkRestore(),
+    ...checkOnlineForm(),
+    ...checkFormAnswersAlike(),
+    ...checkRetention(),
+  );
   return errors;
 }
 
@@ -423,19 +431,22 @@ const submitForm = ({ email, citycode, more = {} }: FormCall) =>
        .map(([name, value]) => `, ${name} => ${value}`)
        .join("")})`;
 
+/** The arguments of a call in the 'report' quota mode: the keys, and the limits given. */
+const report = (
+  visitor: string,
+  network: string | null = null,
+  limits: Record<string, number> = {},
+) => ({
+  p_quota_mode: "'report'",
+  p_visitor_key: lit(visitor),
+  ...(network ? { p_network_key: lit(network) } : {}),
+  ...Object.fromEntries(Object.entries(limits).map(([name, max]) => [name, String(max)])),
+});
+
 /** The online form's function: the calls of each API build, the weekly rule in
- *  both modes, each limit, and its housekeeping. */
+ *  both modes, each limit, the day of a town hall's audition, and its
+ *  housekeeping. */
 function checkOnlineForm(): string[] {
-  const report = (
-    visitor: string,
-    network: string | null = null,
-    limits: Record<string, number> = {},
-  ) => ({
-    p_quota_mode: "'report'",
-    p_visitor_key: lit(visitor),
-    ...(network ? { p_network_key: lit(network) } : {}),
-    ...Object.fromEntries(Object.entries(limits).map(([name, max]) => [name, String(max)])),
-  });
   const place = {
     p_place_unit: "'fr:com:69387'",
     p_place_path: "array['FR', 'fr:reg:84', 'fr:dep:69', 'fr:com:69123', 'fr:com:69387']",
@@ -474,6 +485,26 @@ ${says(
   `(select count(*) from public.testimonies where id in (${testimonyOf("form-a")}, ${testimonyOf("form-b")}) and verification_emailed_at = ${NOW})`,
 )}
 ${says("the 18 arguments placed their bucket", `(select place_unit from public.auditions where audition_en_ligne and citycode = 'db-check-f2')`)}
+${says(
+  "a town hall's new audition is stored with its day",
+  `(select created_at = ${TODAY} and updated_at = ${TODAY} from public.auditions where audition_en_ligne and citycode = 'db-check-f2')`,
+)}
+${says(
+  "public columns of that audition and of its testimony that hold the per-address row's time",
+  `(select (select count(*) from pg_catalog.pg_attribute c
+             where c.attrelid = 'public.auditions'::pg_catalog.regclass and c.attnum > 0 and not c.attisdropped
+               and pg_catalog.has_column_privilege('anon', c.attrelid, c.attnum, 'SELECT')
+               and pg_catalog.to_jsonb(a) ->> c.attname = pg_catalog.to_jsonb(s) ->> 'created_at')
+        || ', ' ||
+          (select count(*) from pg_catalog.pg_attribute c
+             where c.attrelid = 'public.testimonies'::pg_catalog.regclass and c.attnum > 0 and not c.attisdropped
+               and pg_catalog.has_column_privilege('anon', c.attrelid, c.attnum, 'SELECT')
+               and pg_catalog.to_jsonb(t) ->> c.attname = pg_catalog.to_jsonb(s) ->> 'created_at')
+     from public.online_testimony_submissions s
+     join public.testimonies t on t.id = s.testimony_id
+     join public.auditions a on a.id = t.audition_id
+    where s.email_hash = 'form-b' and s.created_at = ${NOW})`,
+)}
 
 -- The weekly rule, reported: nothing stored, the address told once, the call counted.
 ${as("service_role")}
@@ -484,27 +515,47 @@ ${tells("report: an address stored by an older build", submitForm({ email: "form
 ${tells("raise, with keys: the same address", stored(submitForm({ email: "form-c", citycode: "db-check-f1", more: { p_visitor_key: "'visitor-1'" } })))}
 reset role;
 ${says("one testimony for that address, not emailed yet", `(select count(*) from public.testimonies t join public.online_testimony_submissions s on s.testimony_id = t.id where s.email_hash = 'form-c' and t.verification_emailed_at is null)`)}
-${says("visitor-1's hits: stored, repeats", `(select count(*) filter (where stored) || ', ' || count(*) filter (where not stored) from public.online_form_hits where visitor_key = 'visitor-1' and network_key = 'network-1')`)}
+${says("visitor-1's hits: a stored testimony and its repeats alike", hits("visitor_key = 'visitor-1' and network_key = 'network-1'"))}
 
--- Each limit. visitor-1 has 4 calls in the hour.
+-- Each limit. visitor-1 has 4 calls in the hour; the site, 6 calls in the day
+-- once the network's are made, 3 of which stored a testimony.
 ${as("service_role")}
 ${tells("visitor limit 4: a new address", stored(submitForm({ email: "form-d", citycode: "db-check-f1", more: report("visitor-1", "network-1", { p_visitor_hourly_max: 4 }) })))}
 ${tells("visitor limit 4: an address of the week", stored(submitForm({ email: "form-c", citycode: "db-check-f1", more: report("visitor-1", "network-1", { p_visitor_hourly_max: 4 }) })))}
 ${tells("visitor limit 5: a new address", stored(submitForm({ email: "form-d", citycode: "db-check-f1", more: report("visitor-1", "network-1", { p_visitor_hourly_max: 5 }) })))}
 ${tells("network limit 5: another visitor of the network", stored(submitForm({ email: "form-e", citycode: "db-check-f1", more: report("visitor-2", "network-1", { p_network_hourly_max: 5 }) })))}
 ${tells("network limit 5: a visitor of another network", stored(submitForm({ email: "form-e", citycode: "db-check-f1", more: report("visitor-2", "network-2", { p_network_hourly_max: 5 }) })))}
-${tells("site limit 3: a new address", stored(submitForm({ email: "form-f", citycode: "db-check-f1", more: report("visitor-3", null, { p_site_daily_max: 3 }) })))}
-${tells("site limit 3: an address of the week", stored(submitForm({ email: "form-c", citycode: "db-check-f1", more: report("visitor-3", null, { p_site_daily_max: 3 }) })))}
-${tells("site limit 4: a new address", stored(submitForm({ email: "form-f", citycode: "db-check-f1", more: report("visitor-3", null, { p_site_daily_max: 4 }) })))}
-${tells("new town hall 1 of visitor-4", stored(submitForm({ email: "form-g", citycode: "db-check-f3", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 1 }) })))}
-${tells("new town hall 2 of visitor-4, limit 1", stored(submitForm({ email: "form-h", citycode: "db-check-f4", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 1 }) })))}
-${tells("a town hall that exists, visitor-4, limit 1", stored(submitForm({ email: "form-h", citycode: "db-check-f1", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 1 }) })))}
-${tells("new town hall 2 of visitor-4, limit 2", stored(submitForm({ email: "form-i", citycode: "db-check-f4", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 2 }) })))}
+${tells("site limit 6: a new address", stored(submitForm({ email: "form-f", citycode: "db-check-f1", more: report("visitor-3", null, { p_site_daily_max: 6 }) })))}
+${tells("site limit 6: an address of the week", stored(submitForm({ email: "form-c", citycode: "db-check-f1", more: report("visitor-3", null, { p_site_daily_max: 6 }) })))}
+${tells("site limit 7: a new address", stored(submitForm({ email: "form-f", citycode: "db-check-f1", more: report("visitor-3", null, { p_site_daily_max: 7 }) })))}
+${tells("town hall 1 of visitor-4, limit 1", stored(submitForm({ email: "form-g", citycode: "db-check-f3", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 1 }) })))}
+${tells("town hall 2 of visitor-4, a new one, limit 1", stored(submitForm({ email: "form-h", citycode: "db-check-f4", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 1 }) })))}
+${tells("town hall 2 of visitor-4, one that has its audition, limit 1", stored(submitForm({ email: "form-h", citycode: "db-check-f1", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 1 }) })))}
+${tells("town hall 1 of visitor-4 again, limit 1", stored(submitForm({ email: "form-h", citycode: "db-check-f3", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 1 }) })))}
+${tells("town hall 1 of visitor-4, an address of the week, limit 1", stored(submitForm({ email: "form-g", citycode: "db-check-f3", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 1 }) })))}
+${tells("town hall 2 of visitor-4, limit 2", stored(submitForm({ email: "form-i", citycode: "db-check-f4", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 2 }) })))}
+${tells("town hall 3 of visitor-4, an address of the week, limit 2", stored(submitForm({ email: "form-i", citycode: "db-check-f1", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 2 }) })))}
 ${tells("a mode that does not exist", stored(submitForm({ email: "form-j", citycode: "db-check-f1", more: { p_quota_mode: "'silent'" } })))}
 ${tells("an empty visitor key", stored(submitForm({ email: "form-j", citycode: "db-check-f1", more: report("") })))}
 reset role;
 ${says("a refused call leaves no hit: visitor-1's", hits("visitor_key = 'visitor-1'"))}
-${says("visitor-4's hits that created a town hall's audition", hits("visitor_key = 'visitor-4' and new_bucket"))}
+${says(
+  "visitor-4's hits, by town hall",
+  `(select pg_catalog.string_agg(pg_catalog.split_part(bucket, ' ', 1) || ' x' || n, ', ' order by bucket)
+      from (select bucket, count(*) as n from public.online_form_hits where visitor_key = 'visitor-4' group by bucket) b)`,
+)}
+${says(
+  "a hit names its town hall and its month",
+  `(select pg_catalog.bool_and(bucket = 'db-check-f4 ' || pg_catalog.date_trunc('month', current_date)::date)
+      from public.online_form_hits where visitor_key = 'visitor-4' and bucket like 'db-check-f4 %')`,
+)}
+
+-- A day later, the town halls a visitor went to no longer count.
+update public.online_form_hits set created_at = ${ago("25 hours")} where visitor_key = 'visitor-4' and bucket like 'db-check-f3 %';
+${as("service_role")}
+${tells("town hall 3 of visitor-4, a day after town hall 1, limit 1", stored(submitForm({ email: "form-m", citycode: "db-check-f1", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 1 }) })))}
+${tells("the same, limit 2", stored(submitForm({ email: "form-m", citycode: "db-check-f1", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 2 }) })))}
+reset role;
 
 -- An hour later, the visitor's calls no longer count.
 update public.online_form_hits set created_at = ${ago("61 minutes")} where visitor_key = 'visitor-1';
@@ -544,29 +595,38 @@ ${says("hits of more than a day", hits(`created_at < ${ago("24 hours")}`))}`);
     "those calls leave no hit": "0",
     "their testimonies are filed as emailed": "2",
     "the 18 arguments placed their bucket": "fr:com:69387",
+    "a town hall's new audition is stored with its day": "true",
+    "public columns of that audition and of its testimony that hold the per-address row's time":
+      "0, 0",
     "report: a new address": '{"duplicate": false, "audition_created": false}',
     "report: the same address again": '{"notify": true, "duplicate": true}',
     "report: and a third time": '{"notify": false, "duplicate": true}',
     "report: an address stored by an older build": '{"notify": true, "duplicate": true}',
     "raise, with keys: the same address": "refused PT429 weekly_limit",
     "one testimony for that address, not emailed yet": "1",
-    "visitor-1's hits: stored, repeats": "1, 3",
+    "visitor-1's hits: a stored testimony and its repeats alike": "4",
     "visitor limit 4: a new address": "refused PT429 visitor_limit",
     "visitor limit 4: an address of the week": "refused PT429 visitor_limit",
     "visitor limit 5: a new address": "false",
     "network limit 5: another visitor of the network": "refused PT429 network_limit",
     "network limit 5: a visitor of another network": "false",
-    "site limit 3: a new address": "refused PT429 site_limit",
-    "site limit 3: an address of the week": "refused PT429 site_limit",
-    "site limit 4: a new address": "false",
-    "new town hall 1 of visitor-4": "false",
-    "new town hall 2 of visitor-4, limit 1": "refused PT429 bucket_limit",
-    "a town hall that exists, visitor-4, limit 1": "false",
-    "new town hall 2 of visitor-4, limit 2": "false",
+    "site limit 6: a new address": "refused PT429 site_limit",
+    "site limit 6: an address of the week": "refused PT429 site_limit",
+    "site limit 7: a new address": "false",
+    "town hall 1 of visitor-4, limit 1": "false",
+    "town hall 2 of visitor-4, a new one, limit 1": "refused PT429 bucket_limit",
+    "town hall 2 of visitor-4, one that has its audition, limit 1": "refused PT429 bucket_limit",
+    "town hall 1 of visitor-4 again, limit 1": "false",
+    "town hall 1 of visitor-4, an address of the week, limit 1": "true",
+    "town hall 2 of visitor-4, limit 2": "false",
+    "town hall 3 of visitor-4, an address of the week, limit 2": "refused PT429 bucket_limit",
     "a mode that does not exist": "refused 22023 p_quota_mode is 'raise' or 'report'",
     "an empty visitor key": "refused 22023 a visitor or network key holds 1 to 128 characters",
     "a refused call leaves no hit: visitor-1's": "5",
-    "visitor-4's hits that created a town hall's audition": "2",
+    "visitor-4's hits, by town hall": "db-check-f3 x3, db-check-f4 x1",
+    "a hit names its town hall and its month": "true",
+    "town hall 3 of visitor-4, a day after town hall 1, limit 1": "refused PT429 bucket_limit",
+    "the same, limit 2": "false",
     "visitor limit 1, an hour later": "false",
     "an address whose author deleted the testimony": "false",
     "an address whose testimony a moderator removed": '{"notify": true, "duplicate": true}',
@@ -577,23 +637,119 @@ ${says("hits of more than a day", hits(`created_at < ${ago("24 hours")}`))}`);
   });
 }
 
+/** What a visitor is answered does not depend on the address typed. Two
+ *  visitors send the same calls under the same limits, each from a day
+ *  without calls; the one difference is the address of their third call: one
+ *  that already sent a testimony this week for the first visitor (nothing is
+ *  stored), a free one for the second (a testimony is stored, in a town hall
+ *  that had no audition). Call by call, each is accepted or refused like the
+ *  other's: under the API's limits, and under a site limit that the visitor
+ *  reaches alone. */
+function checkFormAnswersAlike(): string[] {
+  const limitSets: Record<string, Record<string, number>> = {
+    api: {
+      p_visitor_hourly_max: 5,
+      p_network_hourly_max: 20,
+      p_site_daily_max: 300,
+      p_visitor_bucket_daily_max: 3,
+    },
+    site: { p_site_daily_max: 4, p_visitor_bucket_daily_max: 3 },
+  };
+  const steps = [
+    "a first town hall",
+    "a second",
+    "a third, the address that differs",
+    "a fourth town hall",
+    "the third again",
+    "the first again",
+    "a sixth call",
+  ];
+  const townHalls = ["t1", "t2", "t3", "t4", "t3", "t1", "t1"];
+  /** The calls of one visitor under one set of limits; `third` is the address
+   *  typed in the third. Each tells 'accepted' whether it stored or repeated,
+   *  or its refusal. */
+  const calls = (set: string, who: string, third: string) => `
+delete from public.online_form_hits;
+${steps
+  .map((step, i) =>
+    tells(
+      `${set} ${who}: ${step}`,
+      `(select case when r ? 'duplicate' then 'accepted' end
+          from ${submitForm({
+            email: i === 2 ? third : `alike-${set}-${who}-${i + 1}`,
+            citycode: `db-check-${set}-${who}-${townHalls[i]}`,
+            more: report(`alike-${set}-${who}`, `alike-net-${set}-${who}`, limitSets[set]),
+          })} as r)`,
+    ),
+  )
+  .join("\n")}`;
+
+  const seen = replay(`
+${as("service_role")}
+${tells("the address of the week is stored first", submitForm({ email: "alike-used", citycode: "db-check-alike-t0", more: report("alike-witness") }) + " ->> 'duplicate'")}
+${Object.keys(limitSets)
+  .map((set) => calls(set, "used", "alike-used") + calls(set, "free", `alike-${set}-free`))
+  .join("\n")}
+reset role;
+${says(
+  "testimonies the third calls stored: used, free",
+  `(select count(*) filter (where s.email_hash = 'alike-used' and a.citycode like 'db-check-%-used-t3') || ', ' ||
+           count(*) filter (where s.email_hash like 'alike-%-free' and a.citycode like 'db-check-%-free-t3')
+      from public.online_testimony_submissions s
+      join public.testimonies t on t.id = s.testimony_id
+      join public.auditions a on a.id = t.audition_id)`,
+)}`);
+
+  const errors = compare(seen, {
+    "the address of the week is stored first": "false",
+    "testimonies the third calls stored: used, free": "0, 2",
+    "api used: a third, the address that differs": "accepted",
+    "api used: a fourth town hall": "refused PT429 bucket_limit",
+    "api used: a sixth call": "refused PT429 visitor_limit",
+    "site used: a third, the address that differs": "accepted",
+    "site used: a fourth town hall": "refused PT429 bucket_limit",
+    "site used: the third again": "accepted",
+    "site used: the first again": "refused PT429 site_limit",
+  });
+  for (const set of Object.keys(limitSets)) {
+    for (const step of steps) {
+      const [used, free] = [seen[`${set} used: ${step}`], seen[`${set} free: ${step}`]];
+      if (used !== free) {
+        errors.push(
+          `${set} limits, ${step}: ${used ?? "not run"} after an address of the week, ${free ?? "not run"} after a free one`,
+        );
+      }
+    }
+  }
+  return errors;
+}
+
 /** purge_expired: a dry run changes nothing and counts what the real run
  *  removes; the real run removes the rows planted past their period, and
- *  leaves those within it. */
+ *  leaves those within it and the testimony the form did not file. */
 function checkRetention(): string[] {
   const online = randomUUID();
   const inPerson = randomUUID();
   // Past their period.
   const [unsent, oldPending, oldToken] = [randomUUID(), randomUUID(), randomUUID()];
   const [staleAccount, addressless] = [randomUUID(), randomUUID()];
-  // Within it.
-  const [sent, recentUnsent, recentPending, recentToken, oldInPerson] = Array.from(
-    { length: 5 },
+  // Within it, or not the purge's: a testimony an account typed into an online
+  // audition was not filed by the form (it has no per-address row).
+  const [sent, recentUnsent, typedIn, recentPending, recentToken, oldInPerson] = Array.from(
+    { length: 6 },
     () => randomUUID(),
   );
   const [recentAccount, staleWithRole, confirmed] = [randomUUID(), randomUUID(), randomUUID()];
   const gone = uuids([unsent, oldPending]);
-  const kept = uuids([sent, recentUnsent, recentPending, recentToken, oldToken, oldInPerson]);
+  const kept = uuids([
+    sent,
+    recentUnsent,
+    typedIn,
+    recentPending,
+    recentToken,
+    oldToken,
+    oldInPerson,
+  ]);
   const testimony = (
     id: string,
     audition: string,
@@ -613,7 +769,7 @@ function checkRetention(): string[] {
       (select count(*) from public.testimonies), (select count(verification_token) from public.testimonies),
       (select count(*) from public.auditions), (select count(*) from public.online_testimony_submissions),
       (select count(*) from public.online_form_hits), (select count(*) from public.audit_log),
-      (select count(*) from auth.users)))`;
+      (select count(*) from auth.audit_log_entries), (select count(*) from auth.users)))`;
 
   const seen = replay(`
 -- Whatever this database already holds past its period goes first: the counts
@@ -624,6 +780,7 @@ values (${lit(inPerson)}, 'db:check', current_date, 'Lyon', 'Audition de contrô
 ${onlineAudition(online, "db-check-purge")}
 ${testimony(unsent, online, "pending", "created_at", ago("31 minutes"))}
 ${testimony(recentUnsent, online, "pending", "created_at", ago("29 minutes"))}
+${testimony(typedIn, online, "pending", "created_at", ago("31 minutes"))}
 ${testimony(sent, online, "pending", "created_at, verification_emailed_at", `${ago("31 minutes")}, ${ago("30 minutes")}`)}
 ${testimony(oldPending, online, "pending", "created_at, verification_emailed_at", `${ago("16 days")}, ${ago("16 days")}`)}
 ${testimony(recentPending, online, "pending", "created_at, verification_emailed_at", `${ago("14 days")}, ${ago("14 days")}`)}
@@ -632,13 +789,17 @@ ${testimony(recentToken, online, "verified", "created_at, verified_at", `${ago("
 ${testimony(oldInPerson, inPerson, "pending", "created_at", ago("400 days"))}
 insert into public.online_testimony_submissions (testimony_id, email_hash, created_at) values
   (${lit(unsent)}, 'purge-unsent', ${ago("31 minutes")}),
+  (${lit(recentUnsent)}, 'purge-recent-unsent', ${ago("29 minutes")}),
   (${lit(sent)}, 'purge-sent', ${ago("31 minutes")}),
   (null, 'purge-old', ${ago("9 days")}),
   (null, 'purge-recent', ${ago("7 days")});
-insert into public.online_form_hits (visitor_key, created_at) values
-  ('purge-old', ${ago("25 hours")}), ('purge-recent', ${ago("23 hours")});
+insert into public.online_form_hits (visitor_key, bucket, created_at) values
+  ('purge-old', 'db-check-purge', ${ago("25 hours")}), ('purge-recent', 'db-check-purge', ${ago("23 hours")});
 insert into public.audit_log (action, target_type, target_id, created_at) values
   ('db_check_purge', 'user', 'old', ${ago("366 days")}), ('db_check_purge', 'user', 'recent', ${ago("364 days")});
+insert into auth.audit_log_entries (instance_id, id, payload, created_at, ip_address) values
+  ('00000000-0000-0000-0000-000000000000', pg_catalog.gen_random_uuid(), '{"action": "login", "db_check_purge": "old"}', ${ago("366 days")}, '192.0.2.1'),
+  ('00000000-0000-0000-0000-000000000000', pg_catalog.gen_random_uuid(), '{"action": "login", "db_check_purge": "recent"}', ${ago("364 days")}, '192.0.2.1');
 ${account(staleAccount, ago("49 hours"), "null", "purge-stale@example.invalid")}
 ${account(addressless, ago("49 hours"), "null", null)}
 ${account(recentAccount, ago("47 hours"), "null", "purge-recent@example.invalid")}
@@ -662,6 +823,7 @@ ${says(
 ${says("per-address rows left", `(select pg_catalog.string_agg(email_hash, ', ' order by email_hash) from public.online_testimony_submissions where email_hash like 'purge-%')`)}
 ${says("hits left", `(select pg_catalog.string_agg(visitor_key, ', ' order by visitor_key) from public.online_form_hits where visitor_key like 'purge-%')`)}
 ${says("journal lines left", `(select pg_catalog.string_agg(target_id, ', ' order by target_id) from public.audit_log where action = 'db_check_purge')`)}
+${says("lines of the sign-in journal left", `(select pg_catalog.string_agg(payload ->> 'db_check_purge', ', ') from auth.audit_log_entries where payload ->> 'db_check_purge' is not null)`)}
 ${says(
   "accounts left",
   `(select pg_catalog.string_agg(coalesce(email, 'no address'), ', ' order by email) from auth.users
@@ -673,19 +835,20 @@ ${calls("anon: release_unsent_online_testimonies", "public.release_unsent_online
 reset role;`);
 
   const counts =
-    "accounts 2, audit_entries 1, form_hits 1, pending_online_testimonies 1, quota_rows 1, tokens 1, unsent_online_testimonies 1";
+    "accounts 2, audit_entries 1, auth_audit_entries 1, form_hits 1, pending_online_testimonies 1, quota_rows 1, tokens 1, unsent_online_testimonies 1";
   return compare(seen, {
     "a dry run counts": counts,
     "after the dry run": "true",
     "the purge removes": counts,
     "a second purge finds nothing":
-      "accounts 0, audit_entries 0, form_hits 0, pending_online_testimonies 0, quota_rows 0, tokens 0, unsent_online_testimonies 0",
+      "accounts 0, audit_entries 0, auth_audit_entries 0, form_hits 0, pending_online_testimonies 0, quota_rows 0, tokens 0, unsent_online_testimonies 0",
     "past their period, left": "0",
-    "within their period, left": "6",
+    "within their period, left": "7",
     "links left: validated 16 days ago, 14 days ago": "0, 1",
-    "per-address rows left": "purge-recent, purge-sent",
+    "per-address rows left": "purge-recent, purge-recent-unsent, purge-sent",
     "hits left": "purge-recent",
     "journal lines left": "recent",
+    "lines of the sign-in journal left": "recent",
     "accounts left":
       "purge-confirmed@example.invalid, purge-recent@example.invalid, purge-role@example.invalid",
     "anon: purge_expired": "refused 42501",

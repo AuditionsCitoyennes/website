@@ -31,11 +31,11 @@ export interface Unit {
   source: "insee" | "overture";
 }
 
-/** Units of the fixtures: Lyon and its 7th arrondissement, and a German city. */
 /** The units abroad of these checks: ids shaped as Overture's are (geo_units_id_shape). */
 export const BERLIN_REGION = "dbc00000-0000-4000-8000-0000000000a1";
 export const BERLIN = "dbc00000-0000-4000-8000-0000000000b1";
 
+/** Units of the fixtures: Lyon and its 7th arrondissement, and a German city. */
 export const UNITS: Unit[] = [
   {
     id: "FR",

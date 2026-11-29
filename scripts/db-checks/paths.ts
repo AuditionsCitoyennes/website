@@ -300,6 +300,26 @@ const ATTEMPTS: [label: string, sql: string, expected: string][] = [
     check("geo_units_name_bounded"),
   ],
   [
+    "a unit whose name holds a line separator",
+    `insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'FR', 'region', 'FR', 'X' || pg_catalog.chr(8232) || 'Y', 'insee', 'db-check')`,
+    check("geo_units_name_bounded"),
+  ],
+  [
+    "a unit whose name turns the text after it right to left",
+    `insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'FR', 'region', 'FR', 'X' || pg_catalog.chr(8238) || 'Y', 'insee', 'db-check')`,
+    check("geo_units_name_bounded"),
+  ],
+  [
+    "a unit whose name opens a direction isolate",
+    `insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'FR', 'region', 'FR', 'X' || pg_catalog.chr(8295) || 'Y', 'insee', 'db-check')`,
+    check("geo_units_name_bounded"),
+  ],
+  [
+    "a unit whose name holds a direction mark, as names of the open division data do",
+    `insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'FR', 'region', 'FR', 'X' || pg_catalog.chr(8206), 'insee', 'db-check')`,
+    ok,
+  ],
+  [
     "a unit named in 121 characters",
     `insert into public.geo_units (id, parent_id, level, country, name, source, geo_release) values ('${NEW_UNIT}', 'FR', 'region', 'FR', pg_catalog.repeat('x', 121), 'insee', 'db-check')`,
     check("geo_units_name_bounded"),

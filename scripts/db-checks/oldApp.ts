@@ -16,7 +16,9 @@
 //
 // checkOldAppLimits: what its key and its tokens do not do past those pages,
 // on the current schema. The public key reads published content and
-// calls the three by-token functions, nothing else; an admin neither reads
+// calls the three by-token functions, nothing else: of the testimonies sent
+// from the site's form it reads the validated ones, and neither it nor a
+// signed-in account lists the others; an admin neither reads
 // nor writes another admin's content; an account whose role was removed reads
 // none of its drafts; nobody validates a testimony or rewrites who wrote and
 // certified it; a role goes with its account and one super admin remains; an
@@ -512,6 +514,10 @@ ${as("anon")}
 ${reads("anon: counts of drafts", "select audition_id from public.audition_testimony_counts", `audition_id = any (${drafts})`)}
 ${reads("anon: drafts", "select id from public.auditions", `id = any (${drafts})`)}
 ${reads("anon: a pending online testimony", "select id from public.testimonies", `id = ${uuid(onlinePending)}`)}
+${reads("anon: a validated online testimony", "select id from public.testimonies", `id = ${uuid(onlineValidated)}`)}
+${reads("anon: a pending in-person testimony", "select id from public.testimonies", `id = ${uuid(theirTestimony)}`)}
+${says("anon: the ids of the unvalidated online testimonies", "pg_catalog.cardinality(public.online_testimony_ids(true))")}
+${says("anon: the ids of the online testimonies", "pg_catalog.cardinality(public.online_testimony_ids(false))")}
 ${says("anon: has_role", `public.has_role('admin', ${uuid(admin)})`)}
 ${says("anon: verify_testimony", `public.verify_testimony('verify', ${lit(token)})`)}
 ${reads("anon: get_audit_log", "select * from public.get_audit_log()")}
@@ -534,6 +540,8 @@ ${asAuthenticated(pending)}
 ${calls("pending: an audit entry about itself", audit(pending, "account_deleted", pending))}
 ${calls("pending: a server's audit entry", audit(pending, "registration_approved", pending))}
 ${reads("pending: drafts", "select id from public.auditions", `id = any (${drafts})`)}
+${reads("pending: the online testimonies", "select id from public.testimonies", `id = any (${uuids([onlinePending, onlineValidated])})`)}
+${says("pending: the ids of the unvalidated online testimonies", "pg_catalog.cardinality(public.online_testimony_ids(true))")}
 ${reads("pending: audit_log", "select id from public.audit_log")}
 ${writes("pending: truncates audit_log", "truncate public.audit_log")}
 ${says("pending: has_role", `public.has_role('admin', ${uuid(admin)})`)}
@@ -553,6 +561,8 @@ ${writes("admin: deletes another admin's testimony", `delete from public.testimo
 ${writes("admin: deletes the testimonies of another admin's audition", `delete from public.testimonies where audition_id = ${uuid(theirs)}`)}
 ${writes("admin: edits another admin's audition", `update public.auditions set title = 'x' where id = ${uuid(theirs)}`)}
 ${writes("admin: deletes another admin's audition", `delete from public.auditions where id = ${uuid(theirs)}`)}
+${reads("admin: the online testimonies", "select id from public.testimonies", `id = any (${uuids([onlinePending, onlineValidated])})`)}
+${says("admin: the ids of the unvalidated online testimonies", "pg_catalog.cardinality(public.online_testimony_ids(true))")}
 ${writes("admin: edits an online testimony", `update public.testimonies set content = 'x' where id = ${uuid(onlineValidated)}`)}
 ${writes("admin: deletes an online testimony", `delete from public.testimonies where id = ${uuid(onlineValidated)}`)}
 ${writes("admin: moves an own testimony to another audition", `update public.testimonies set audition_id = ${uuid(theirs)} where id = ${uuid(myPending)}`)}
@@ -619,6 +629,7 @@ ${says(
 ${asAuthenticated(former)}
 ${reads("former admin: an own draft", "select id from public.auditions", `id = ${uuid(formerDraft)}`)}
 ${reads("former admin: the testimonies of that draft", "select id from public.testimonies", `id = ${uuid(formerTestimony)}`)}
+${reads("former admin: the online testimonies", "select id from public.testimonies", `id = any (${uuids([onlinePending, onlineValidated])})`)}
 ${reads("former admin: admin_testimonies", `select * from public.admin_testimonies(p_audition_id => ${uuid(formerDraft)})`)}
 ${writes("former admin: edits an own draft", `update public.auditions set title = 'x' where id = ${uuid(formerDraft)}`)}
 ${calls("former admin: an 'account_deleted' line", audit(former, "account_deleted", former))}
@@ -627,6 +638,9 @@ reset role;
 -- A super admin: everything on content, but no validation in a witness's place,
 -- and the last super admin role stays.
 ${asAuthenticated(superAdmin)}
+${reads("super admin: the online testimonies", "select id from public.testimonies", `id = any (${uuids([onlinePending, onlineValidated])})`)}
+${writes("super admin: edits a pending online testimony", `update public.testimonies set content = 'Relu' where id = ${uuid(onlinePending)}`)}
+${writes("super admin: deletes a pending online testimony", `delete from public.testimonies where id = ${uuid(onlinePending)}`)}
 ${writes("super admin: validates a pending testimony", `update public.testimonies set verification_status = 'verified' where id = ${uuid(theirTestimony)}`)}
 ${calls("super admin: a 'role_deleted' line with 3 kB", audit(superAdmin, "role_deleted", other, kb(3)))}
 ${calls("super admin: a 'role_deleted' line about a 65-character id", audit(superAdmin, "role_deleted", "x".repeat(65)))}
@@ -666,6 +680,10 @@ ${says(
     "anon: counts of drafts": "rows 0",
     "anon: drafts": "rows 0",
     "anon: a pending online testimony": "rows 0",
+    "anon: a validated online testimony": "rows 1",
+    "anon: a pending in-person testimony": "rows 1",
+    "anon: the ids of the unvalidated online testimonies": "refused 42501",
+    "anon: the ids of the online testimonies": "refused 42501",
     "anon: has_role": "refused 42501",
     "anon: verify_testimony": "refused 42501",
     "anon: get_audit_log": "refused 42501",
@@ -684,6 +702,8 @@ ${says(
     "pending: an audit entry about itself": "refused 42501",
     "pending: a server's audit entry": "refused 42501",
     "pending: drafts": "rows 0",
+    "pending: the online testimonies": "rows 1",
+    "pending: the ids of the unvalidated online testimonies": "refused 42501",
     "pending: audit_log": "refused 42501",
     "pending: truncates audit_log": "refused 42501",
     "pending: has_role": "refused 42501",
@@ -699,6 +719,8 @@ ${says(
     "admin: deletes the testimonies of another admin's audition": "rows 0",
     "admin: edits another admin's audition": "rows 0",
     "admin: deletes another admin's audition": "rows 0",
+    "admin: the online testimonies": "rows 2",
+    "admin: the ids of the unvalidated online testimonies": "refused 42501",
     "admin: edits an online testimony": "rows 0",
     "admin: deletes an online testimony": "rows 0",
     // Written, and the audition kept: see "the testimony the admin tried to move".
@@ -732,9 +754,13 @@ ${says(
     "who wrote and certified the testimony added in another's name": "true",
     "former admin: an own draft": "rows 0",
     "former admin: the testimonies of that draft": "rows 0",
+    "former admin: the online testimonies": "rows 1",
     "former admin: admin_testimonies": "refused 42501",
     "former admin: edits an own draft": "rows 0",
     "former admin: an 'account_deleted' line": "refused 42501",
+    "super admin: the online testimonies": "rows 2",
+    "super admin: edits a pending online testimony": "rows 1",
+    "super admin: deletes a pending online testimony": "rows 1",
     "super admin: validates a pending testimony": "refused 42501",
     "super admin: a 'role_deleted' line with 3 kB": "refused 22023",
     "super admin: a 'role_deleted' line about a 65-character id": "refused 42501",
