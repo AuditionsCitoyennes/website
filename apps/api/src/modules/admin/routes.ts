@@ -376,10 +376,8 @@ export default async function adminRoutes(app: FastifyInstance) {
   // ---- One audition, as the reader of the audit log opens it (super admin) ----
 
   // Whatever its status: a draft is exactly what a super admin wants to look at
-  // when the log says an admin has just added it. A draft is not readable
-  // through RLS until the policy migration is applied, hence the service
-  // client — reached only once the caller is known to be a super admin, and
-  // for what that migration lets a super admin read anyway.
+  // when the log says an admin has just added it. Read with the service role,
+  // as everything else here, once the caller is known to be a super admin.
   // Explicit testimony columns: `*` would hand out emails and verification
   // tokens, which a preview has no use for.
   app.get<{ Params: { id: string } }>("/auditions/:id", async (req, reply) => {
@@ -388,8 +386,7 @@ export default async function adminRoutes(app: FastifyInstance) {
     if (!UUID.safeParse(req.params.id).success) {
       return reply.notFound("Audition introuvable");
     }
-    const client = hasServiceRole ? adminClient : req.supabase;
-    const { data, error } = await client
+    const { data, error } = await adminClient
       .from("auditions")
       .select(
         "id, title, date, location, content, status, created_at, testimonies(id, person_name, person_info, content, topics, verification_status, created_at)",
@@ -400,14 +397,14 @@ export default async function adminRoutes(app: FastifyInstance) {
     if (!data) {
       // Deleted since the entry was written…
       if (hasServiceRole) return reply.notFound("Audition introuvable");
-      // …or, without the service key, a draft that RLS hides: not to be
-      // reported as gone.
+      // …or, without the service key (the client then holds the public
+      // key), a draft it cannot read: not to be reported as gone.
       return reply.code(503).send({
         error:
           "SUPABASE_SERVICE_ROLE_KEY n'est pas configuré — audition illisible (brouillon) ou supprimée.",
       });
     }
-    const whole = await withWholeTestimonies(client, data);
+    const whole = await withWholeTestimonies(adminClient, data);
     if (whole.kind === "dbError") throw new Error(`audition preview: ${whole.message}`);
     return whole.audition;
   });
