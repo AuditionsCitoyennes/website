@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import { AUDITION_QUESTIONS, ONLINE_ANSWER_MAX, onlineTestimonySchema } from "@ac/shared";
-import { api, ApiError } from "@/shared/api/client";
+import { apiFetch, ApiError } from "@/shared/api/client";
+import CaptchaZone from "@/shared/captcha/CaptchaZone.vue";
+import { useCaptcha } from "@/shared/captcha/turnstile";
 import { vAutogrow } from "@/shared/ui/directives/autogrow";
 import ModalDialog from "@/shared/ui/dialog/ModalDialog.vue";
 import { ROUTE } from "@/shared/routes";
 import CommuneCombobox, { type Commune } from "./CommuneCombobox.vue";
-import { isWeeklyQuotaRefusal, noteTestimony } from "@/shared/testimony/testifyNudge";
+import { noteTestimony } from "@/shared/testimony/testifyNudge";
 
 // "Témoigner": anyone — signed in or not — leaves a testimony. It joins the
 // online audition of the month of their commune's town hall, and is published
-// only once they have clicked the link sent to their email.
+// only once they have clicked the link sent to their email. The API answers
+// the same whether the address already sent one this week or not (it tells
+// the address by email): so does this page.
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ close: [] }>();
@@ -24,6 +28,9 @@ const answers = ref(AUDITION_QUESTIONS.map(() => ""));
 const consent = ref(false);
 /** Never seen by a person: a robot fills it in. */
 const website = ref("");
+
+/** The captcha of a build that has one: a token for each sending. */
+const captcha = useCaptcha();
 
 const sending = ref(false);
 const error = ref("");
@@ -79,12 +86,18 @@ async function submit() {
   }
   sending.value = true;
   try {
-    const result = await api.post<{
+    const proof = await captcha.proof(() => void submit());
+    if (!proof) return;
+    const result = await apiFetch<{
       ok: true;
       townHall?: string;
       title?: string;
       devVerificationUrl?: string;
-    }>("/api/online-testimonies", parsed.data, false);
+    }>("/api/online-testimonies", {
+      method: "POST",
+      body: JSON.stringify(parsed.data),
+      headers: proof.token ? { "X-Captcha-Token": proof.token } : {},
+    });
     sent.value = {
       townHall: result.townHall,
       title: result.title,
@@ -95,10 +108,6 @@ async function submit() {
   } catch (e) {
     error.value =
       e instanceof ApiError ? e.message : "Votre témoignage n'a pas pu être envoyé. Réessayez.";
-    // This address already testified this week (from another device, say):
-    // the invitation would ask for one the API refuses, so it calms down too.
-    // The exact date is unknown; "now" keeps it calm a week at most too long.
-    if (e instanceof ApiError && isWeeklyQuotaRefusal(e.status, e.message)) noteTestimony();
   } finally {
     sending.value = false;
   }
@@ -121,7 +130,7 @@ async function submit() {
     <!-- Sent: what happens now. -->
     <div v-if="sent" class="sent">
       <p>
-        Un email vient de vous être envoyé à <strong>{{ email }}</strong
+        Nous envoyons un email à <strong>{{ email }}</strong
         >. Cliquez sur le lien qu'il contient pour valider votre témoignage : il ne sera publié
         qu'ensuite.
       </p>
@@ -129,7 +138,13 @@ async function submit() {
         Il rejoindra l'« {{ sent.title }} » de la {{ sent.townHall }}.
       </p>
       <p class="muted">
-        Rien reçu ? Regardez dans vos courriers indésirables. Le lien est valable 14 jours.
+        Un seul témoignage par semaine et par adresse : si cette adresse en a déjà envoyé un ces 7
+        derniers jours, celui-ci n'est pas enregistré, et nous vous écrivons une fois pour vous
+        expliquer comment remplacer le premier.
+      </p>
+      <p class="muted">
+        Rien reçu au bout d'une heure ? Regardez dans vos courriers indésirables, puis envoyez à
+        nouveau votre témoignage. Le lien est valable 14 jours.
       </p>
       <!-- Local development without an email key: the link, right here. -->
       <p v-if="sent.devVerificationUrl" class="dev-link">
@@ -248,6 +263,8 @@ async function submit() {
         <span aria-hidden="true">·</span>
         <a :href="ROUTE.rules.path" target="_blank" rel="noopener">Règles de publication</a>
       </p>
+
+      <CaptchaZone :captcha="captcha" />
 
       <p v-if="error" class="error" role="alert">{{ error }}</p>
 
