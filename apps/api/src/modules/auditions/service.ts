@@ -642,21 +642,30 @@ const takenId = (error: { code?: string } | null) => error?.code === "23505";
 
 /**
  * Says which testimonies' verification email the provider accepted: the
- * admin list offers to send the others again. Right after the email, while
- * the link is the one it carried (no other link is issued within a minute of
- * the last: testimonies/service.ts).
+ * admin list offers to send the others again. Only where the row still holds
+ * the link that was sent (`token`): a testimony whose address changed
+ * meanwhile has a new link, which waits for its own email.
  */
 export async function markVerificationEmailed(
   client: Client,
   log: FastifyBaseLogger,
-  ids: string[],
+  sent: { id: string; token: string }[],
 ): Promise<void> {
   const at = new Date().toISOString();
-  for (let i = 0; i < ids.length; i += 100) {
+  for (let i = 0; i < sent.length; i += 100) {
+    const some = sent.slice(i, i + 100);
+    // Each token is one row's own: a row matches only with the link it was sent.
     const { error } = await client
       .from("testimonies")
       .update({ verification_emailed_at: at })
-      .in("id", ids.slice(i, i + 100))
+      .in(
+        "id",
+        some.map((s) => s.id),
+      )
+      .in(
+        "verification_token",
+        some.map((s) => s.token),
+      )
       .eq("verification_status", "pending");
     if (error) log.warn({ err: error }, "verification email times not stored");
   }
@@ -665,7 +674,7 @@ export async function markVerificationEmailed(
 /**
  * Create an audition with optional inline testimonies; testimonies with an
  * email get a verification token and a batch verification email. The
- * audition takes `id` when given (the creation's Idempotency-Key): a second
+ * audition takes `id` when given (from the creation's Idempotency-Key): a second
  * creation with it answers "duplicate" and writes nothing.
  */
 export async function createAudition(
@@ -732,13 +741,20 @@ export async function createAudition(
 
   const { error: terr } =
     rows.length > 0 ? await client.from("testimonies").insert(rows) : { error: null };
+  // Not kept without its testimonies: sent again with the same key, the
+  // creation makes the whole audition.
+  const { error: derr } = terr
+    ? await client.from("auditions").delete().eq("id", auditionId)
+    : { error: null };
+  if (derr) log.error({ err: derr, audition: auditionId }, "audition without its testimonies kept");
   // Once everything is written and placed — not after the audition alone,
   // which only opened a window where it was public with no testimonies. (A
   // read in flight across this write is not stored: lib/cache.ts.)
   invalidatePublicCaches();
+  if (terr && !derr) return { kind: "dbError", message: terr.message };
   nudgePlacementJob();
-  // Logged before the early return below: the audition exists by now whether
-  // or not its testimonies went in.
+  // Logged before the early return below: the audition exists by now, with
+  // its testimonies or (not removed) without them.
   await logAudit(client, log, {
     actorId,
     action: "audition_created",
@@ -781,7 +797,9 @@ export async function createAudition(
     await markVerificationEmailed(
       client,
       log,
-      mailed.filter((_, i) => report.results[i]?.success === true).map((r) => r.id),
+      mailed
+        .filter((_, i) => report.results[i]?.success === true)
+        .map((r) => ({ id: r.id, token: r.verification_token })),
     );
     emailReport = { success: report.success, sent: report.sent, failed: report.failed };
   }

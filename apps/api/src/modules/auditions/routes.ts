@@ -89,11 +89,11 @@ export default async function auditionRoutes(app: FastifyInstance) {
 
   // Create an audition with optional inline testimonies; testimonies with an
   // email get a verification token and a batch verification email. An
-  // Idempotency-Key (a UUID) becomes its id: sent again, it answers 409.
+  // Idempotency-Key (a UUID) gives its id: sent again, it answers 409.
   app.post("/", { preHandler: app.authenticate }, async (req, reply) => {
     const actor = await adminActor(req, reply);
     if (!actor) return reply;
-    const key = idempotencyKey(req);
+    const key = idempotencyKey(req, actor.id);
     if (key === null) return reply.badRequest(BAD_IDEMPOTENCY_KEY);
     const parsed = createAuditionSchema.safeParse(req.body);
     if (!parsed.success) {

@@ -193,11 +193,11 @@ export default async function testimonyRoutes(app: FastifyInstance) {
 
   // Add a testimony to an audition the caller manages; sends a verification
   // email when an email address is provided. An Idempotency-Key (a UUID)
-  // becomes its id: sent again, it answers 409.
+  // gives its id: sent again, it answers 409.
   app.post("/", { preHandler: app.authenticate }, async (req, reply) => {
     const actor = await adminActor(req, reply);
     if (!actor) return reply;
-    const key = idempotencyKey(req);
+    const key = idempotencyKey(req, actor.id);
     if (key === null) return reply.badRequest(BAD_IDEMPOTENCY_KEY);
     const parsed = createTestimonySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -309,7 +309,7 @@ export default async function testimonyRoutes(app: FastifyInstance) {
         return refuse(
           reply.header("Retry-After", "60"),
           429,
-          "Un email vient de partir pour ce témoignage. Réessayez dans une minute.",
+          "Le lien de ce témoignage date de moins d'une minute. Réessayez dans un instant.",
           "recently_sent",
         );
       }

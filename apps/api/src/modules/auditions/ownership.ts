@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { hasServiceRole } from "../../config";
 import { getRoles, requireAdmin } from "../../lib/auth";
@@ -104,15 +105,21 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isUuid = (id: string): boolean => UUID.test(id);
 
 /**
- * The creation's Idempotency-Key: a UUID the new row takes as its id, so the
+ * The id a creation's row takes from its Idempotency-Key (a UUID), so the
  * same request sent twice (a double click, a retry after a lost answer)
- * creates one row, the second answered 409. Undefined when the header is
- * absent; null when it is not a UUID (answered 400).
+ * creates one row, the second answered 409. The id is derived from the key
+ * and the account: one account's keys never name another account's rows.
+ * Undefined when the header is absent; null when it is not a UUID (answered
+ * 400).
  */
-export function idempotencyKey(req: FastifyRequest): string | null | undefined {
+export function idempotencyKey(req: FastifyRequest, actorId: string): string | null | undefined {
   const value = req.headers["idempotency-key"];
   if (value === undefined) return undefined;
-  return typeof value === "string" && isUuid(value) ? value.toLowerCase() : null;
+  if (typeof value !== "string" || !isUuid(value)) return null;
+  const hex = createHash("sha256").update(`${actorId}:${value.toLowerCase()}`).digest("hex");
+  // A version 8 UUID (RFC 9562: its bits are the application's).
+  const variant = "89ab".charAt(parseInt(hex.charAt(16), 16) & 3);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
 /** The answer to an Idempotency-Key that is not a UUID. */

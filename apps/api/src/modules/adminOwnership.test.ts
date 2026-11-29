@@ -465,7 +465,8 @@ test("an Idempotency-Key: the same creation sent four times at once makes one au
   assert.deepEqual(answers.map((r) => r.statusCode).sort(), [201, 409, 409, 409]);
   assert.equal(answers.find((r) => r.statusCode === 409)?.json().code, "already_created");
   assert.equal(db.tables.auditions.length, before + 1);
-  assert.equal(row("auditions", key)?.created_by, PEOPLE.adminA);
+  const made = answers.find((r) => r.statusCode === 201)!.json().id;
+  assert.equal(row("auditions", made)?.created_by, PEOPLE.adminA);
   assert.equal(up.of("resend").length, 1, "one email to the witness");
 
   const t = randomUUID();
@@ -476,12 +477,59 @@ test("an Idempotency-Key: the same creation sent four times at once makes one au
     "idempotency-key": t,
   });
   assert.deepEqual([first.statusCode, again.statusCode], [201, 409]);
-  assert.equal(db.tables.testimonies.filter((x) => x.id === t).length, 1);
+  const added = first.json().testimony.id;
+  assert.equal(db.tables.testimonies.filter((x) => x.id === added).length, 1);
 
   const bad = await call("adminA", "POST", "/api/auditions", newAudition(), {
     "idempotency-key": "same-key",
   });
   assert.equal(bad.statusCode, 400);
+});
+
+test("an Idempotency-Key names one account's creations only", async () => {
+  const key = randomUUID();
+  const mine = await call("adminA", "POST", "/api/auditions", newAudition(), {
+    "idempotency-key": key,
+  });
+  assert.equal(mine.statusCode, 201, mine.body);
+  // Another account's key, or a row's id as a key: a creation of its own.
+  for (const other of [key, mine.json().id, B_PUBLISHED]) {
+    const res = await call("adminB", "POST", "/api/auditions", newAudition(), {
+      "idempotency-key": other,
+    });
+    assert.equal(res.statusCode, 201, res.body);
+    assert.ok(![mine.json().id, B_PUBLISHED].includes(res.json().id));
+  }
+  const t = await call("adminA", "POST", "/api/testimonies", newTestimony(A_DRAFT), {
+    "idempotency-key": T_A_VERIFIED,
+  });
+  assert.equal(t.statusCode, 201, t.body);
+  assert.notEqual(t.json().testimony.id, T_A_VERIFIED);
+});
+
+test("testimonies refused at creation: no audition is kept, the same key creates it whole", async () => {
+  const key = randomUUID();
+  const before = db.tables.auditions.length;
+  let refusals = 1;
+  db.refuse = (method, url) =>
+    method === "POST" && url.pathname.endsWith("/testimonies") && refusals-- > 0
+      ? { status: 400, code: "23514", message: "new row violates check constraint" }
+      : null;
+  try {
+    const failed = await call("adminA", "POST", "/api/auditions", newAudition(), {
+      "idempotency-key": key,
+    });
+    assert.equal(failed.statusCode, 400);
+    assert.ok(!failed.body.includes("constraint"));
+    assert.equal(db.tables.auditions.length, before);
+    const again = await call("adminA", "POST", "/api/auditions", newAudition(), {
+      "idempotency-key": key,
+    });
+    assert.equal(again.statusCode, 201, again.body);
+    assert.equal(db.tables.testimonies.filter((x) => x.audition_id === again.json().id).length, 2);
+  } finally {
+    db.refuse = () => null;
+  }
 });
 
 // ---- Verification emails ---------------------------------------------------------
@@ -532,23 +580,141 @@ test("an email refused at creation: recorded, offered again, sent again once", a
 test("an edit while emails fail: the link sent before keeps working", async () => {
   const before = row("testimonies", T_A)!.verification_token;
   up.answers.resend = refuseEmail;
-  const res = await call("adminA", "PATCH", `/api/testimonies/${T_A}`, {
-    email: "nouvelle@example.test",
-  });
+  const res = await call("adminA", "PATCH", `/api/testimonies/${T_A}`, { content: "Corrigé." });
   assert.equal(res.statusCode, 200, res.body);
   assert.equal(res.json().reverificationSent, false);
   const t = row("testimonies", T_A)!;
   assert.equal(t.verification_token, before, "the link sent before is still the link");
   assert.equal(t.verification_issued_at, LONG_AGO, "and keeps its issue time");
-  assert.equal(t.verification_emailed_at, null, "nothing reached the new address");
-  assert.equal(res.json().testimony.email_unsent, true);
+  assert.equal(t.verification_emailed_at, LONG_AGO, "it reached this address");
+  assert.equal(res.json().testimony.email_unsent, false);
 
-  // Back: a new link to the new address replaces it.
+  // Back: a new link replaces it.
   up.answers.resend = accept;
   const ok = await call("adminA", "PATCH", `/api/testimonies/${T_A}`, { content: "Autre." });
   assert.equal(ok.json().reverificationSent, true);
   assert.notEqual(row("testimonies", T_A)!.verification_token, before);
   assert.equal(ok.json().testimony.email_unsent, false);
+});
+
+/** Whether any testimony still holds `token` (what the verification page looks up). */
+const holds = (token: unknown) => db.tables.testimonies.some((x) => x.verification_token === token);
+
+test("a corrected address: the link mailed to the old one stops working at once", async () => {
+  const first = row("testimonies", T_A)!.verification_token;
+  const res = await call("adminA", "PATCH", `/api/testimonies/${T_A}`, {
+    email: "nouvelle@example.test",
+  });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.json().reverificationSent, true);
+  assert.ok(!holds(first), "the old address's link opens nothing");
+  const second = row("testimonies", T_A)!.verification_token;
+  const [mail] = up.of("resend");
+  assert.ok(mail.body.includes("nouvelle@example.test") && mail.body.includes(String(second)));
+  assert.equal(res.json().testimony.email_unsent, false);
+
+  // Again within the minute: the address and its link change, no email leaves.
+  const soon = await call("adminA", "PATCH", `/api/testimonies/${T_A}`, {
+    email: "troisieme@example.test",
+  });
+  assert.equal(soon.statusCode, 200, soon.body);
+  assert.equal(soon.json().reverificationSent, false);
+  assert.equal(soon.json().testimony.email_unsent, true);
+  assert.ok(!holds(second));
+  assert.equal(up.of("resend").length, 1);
+  assert.equal(
+    (await call("adminA", "POST", `/api/testimonies/${T_A}/resend-verification`)).statusCode,
+    429,
+  );
+
+  // A minute later, sent again: a new link, to the corrected address.
+  const third = row("testimonies", T_A)!.verification_token;
+  row("testimonies", T_A)!.verification_issued_at = new Date(Date.now() - 5 * 60_000).toISOString();
+  const sent = await call("adminA", "POST", `/api/testimonies/${T_A}/resend-verification`);
+  assert.equal(sent.statusCode, 200, sent.body);
+  const t = row("testimonies", T_A)!;
+  assert.ok(!holds(third));
+  assert.ok(up.of("resend")[1].body.includes("troisieme@example.test"));
+  assert.ok(up.of("resend")[1].body.includes(String(t.verification_token)));
+  assert.ok(t.verification_emailed_at);
+});
+
+test("a corrected address while emails fail: no old link left, and it may be sent again at once", async () => {
+  const first = row("testimonies", T_A)!.verification_token;
+  up.answers.resend = refuseEmail;
+  const res = await call(
+    "adminA",
+    "POST",
+    "/api/testimonies",
+    newTestimony(A_DRAFT, {
+      email: "d@example.test",
+    }),
+  );
+  assert.equal(res.statusCode, 201, res.body);
+  assert.equal(res.json().emailSent, false);
+  assert.ok(!res.body.includes("daily quota"), "the provider's answer stays in the log");
+
+  const edit = await call("adminA", "PATCH", `/api/testimonies/${T_A}`, {
+    email: "nouvelle@example.test",
+  });
+  assert.equal(edit.statusCode, 200, edit.body);
+  assert.equal(edit.json().reverificationSent, false);
+  assert.equal(edit.json().testimony.email_unsent, true);
+  assert.ok(!holds(first));
+  assert.equal(row("testimonies", T_A)!.verification_issued_at, LONG_AGO);
+
+  up.answers.resend = accept;
+  const sent = await call("adminA", "POST", `/api/testimonies/${T_A}/resend-verification`);
+  assert.equal(sent.statusCode, 200, sent.body);
+  assert.ok(up.of("resend").at(-1)!.body.includes("nouvelle@example.test"));
+});
+
+test("an address changed while an email is on its way: the testimony waits for its own", async () => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  up.answers.resend = async () => {
+    await held;
+    return accept();
+  };
+  const leaving = async () => {
+    while (up.of("resend").length === 0) await new Promise((r) => setImmediate(r));
+  };
+
+  // A sending again in flight, then the address corrected.
+  const resend = call("adminA", "POST", `/api/testimonies/${T_A}/resend-verification`);
+  await leaving();
+  const edit = await call("adminA", "PATCH", `/api/testimonies/${T_A}`, {
+    email: "nouvelle@example.test",
+  });
+  assert.equal(edit.json().reverificationSent, false);
+  release();
+  assert.equal((await resend).statusCode, 200);
+  let t = row("testimonies", T_A)!;
+  assert.deepEqual([t.email, t.verification_emailed_at], ["nouvelle@example.test", null]);
+  assert.ok(!up.of("resend")[0].body.includes(String(t.verification_token)));
+
+  // Two corrections, the first one's email in flight.
+  up.reset();
+  const later = new Promise<void>((resolve) => (release = resolve));
+  up.answers.resend = async () => {
+    await later;
+    return accept();
+  };
+  t.verification_issued_at = LONG_AGO;
+  const toB = call("adminA", "PATCH", `/api/testimonies/${T_A}`, { email: "b2@example.test" });
+  await leaving();
+  const toC = await call("adminA", "PATCH", `/api/testimonies/${T_A}`, {
+    email: "c2@example.test",
+  });
+  release();
+  assert.equal((await toB).json().reverificationSent, true);
+  assert.equal(toC.json().testimony.email_unsent, true);
+  t = row("testimonies", T_A)!;
+  assert.deepEqual([t.email, t.verification_emailed_at], ["c2@example.test", null]);
+  assert.equal(up.of("resend").length, 1);
+  assert.ok(!up.of("resend")[0].body.includes(String(t.verification_token)));
+  const list = (await call("adminA", "GET", `/api/testimonies/for-audition/${A_DRAFT}`)).json();
+  assert.equal(list.find((x: Row) => x.id === T_A).email_unsent, true);
 });
 
 test("edits sent at once: one new link, one email", async () => {
