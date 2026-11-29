@@ -256,7 +256,9 @@ test("only a super admin decides, lists registrations and roles; a bad action or
     assert.equal((await get(url, admin)).statusCode, 403, url);
   }
   assert.equal((await decide(person.id, { action: "approve" }, admin)).statusCode, 403);
-  assert.equal((await decide(person.id, { action: "promote" })).statusCode, 400);
+  const unknown = await decide(person.id, { action: ["approve"] });
+  assert.equal(unknown.statusCode, 400);
+  assert.equal(unknown.json().message, "Action inconnue (approve ou decline).");
   assert.equal((await decide("not-a-uuid", { action: "approve" })).statusCode, 400);
   assert.deepEqual(accounts.events, []);
 });

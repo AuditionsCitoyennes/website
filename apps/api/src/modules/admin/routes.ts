@@ -18,7 +18,9 @@ import { withWholeTestimonies } from "../auditions/service";
 
 // Only the decision: the account, its address and its name are read from the
 // database.
-const registrationActionSchema = z.object({ action: z.enum(["approve", "decline"]) });
+const registrationActionSchema = z.object({
+  action: z.enum(["approve", "decline"], { error: "Action inconnue (approve ou decline)." }),
+});
 
 /** A page of the journal: at most 50 lines, from at most 100,000 lines back. */
 const integerParam = (min: number, max: number) =>
