@@ -7,7 +7,13 @@
 --                           fr:com: and its INSEE code), or an Overture
 --                           division id: the shapes the read functions accept
 --                           (ac.unit_id_ok);
---   geo_units_name_bounded  the name is one line of 1 to 120 characters;
+--   geo_units_name_bounded  the name is one line of 1 to 120 characters,
+--                           without a control character, a line or paragraph
+--                           separator (U+2028, U+2029) or a character that
+--                           sets the direction of the text after it (U+202A
+--                           to U+202E, U+2066 to U+2069). The direction marks
+--                           (U+200E, U+200F, U+061C) pass: names of the open
+--                           division data hold them;
 --   geo_units_point_range   the label point, when there is one, is on the
 --                           globe: latitude -90 to 90, longitude -180 to 180.
 -- Each is added unchecked, then checked against the existing rows as a second
@@ -27,7 +33,7 @@ alter table public.geo_units
   add constraint geo_units_id_shape
     check (id ~ '^([A-Z]{2}|fr:(reg|dep|com):[0-9AB]{2,5}|[0-9a-f-]{32,36})$') not valid,
   add constraint geo_units_name_bounded
-    check (pg_catalog.char_length(name) between 1 and 120 and name !~ '[[:cntrl:]]') not valid,
+    check (pg_catalog.char_length(name) between 1 and 120 and name !~ '[[:cntrl:]\u2028-\u202E\u2066-\u2069]') not valid,
   add constraint geo_units_point_range
     check ((lat is null or lat between -90 and 90) and (lng is null or lng between -180 and 180))
     not valid;
@@ -45,7 +51,7 @@ begin
   end if;
 
   select count(*) into v_breaking from public.geo_units
-   where not (pg_catalog.char_length(name) between 1 and 120 and name !~ '[[:cntrl:]]');
+   where not (pg_catalog.char_length(name) between 1 and 120 and name !~ '[[:cntrl:]\u2028-\u202E\u2066-\u2069]');
   if v_breaking = 0 then
     alter table public.geo_units validate constraint geo_units_name_bounded;
   else
