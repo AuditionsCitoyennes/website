@@ -505,10 +505,10 @@ jobs:
     # After the API when both go (never a site against an API that failed);
     # without a build for a rollback.
     if: >-
-      always() && needs.plan.result == 'success' && needs.plan.outputs.site == 'true' &&
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.site == 'true' &&
       (needs.api.result == 'success' || needs.api.result == 'skipped') &&
       (needs.site-build.result == 'success' ||
-       (needs.site-build.result == 'skipped' && needs.plan.outputs.worker_version != ''))
+       (needs.site-build.result == 'skipped' && needs.plan.outputs.worker_version != '')) }}
     runs-on: ubuntu-24.04
     environment: production
     timeout-minutes: 25
