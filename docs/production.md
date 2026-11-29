@@ -598,6 +598,10 @@ than the last rotation.
 **Both**: `target: both` with both inputs. **Forward again**: run with no
 input (staging's commit) or with the commit.
 
+**Database.** A restore (docs/backups.md) brings back the grants and policies
+of the day of its dump: after a restore of a dump made before switch day's
+step 9, apply the cutover file again.
+
 ## Turning on what ships off
 
 Each of these is off until set, and each has an order.
