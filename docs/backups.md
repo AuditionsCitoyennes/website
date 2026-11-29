@@ -13,7 +13,7 @@ plan keeps no backup of its own: these are the only copies.
 | Upload key | IAM application allowed `ObjectStorageObjectsWrite` only: it can add files, not read, list or delete them |
 
 A run fails, and GitHub emails the owner, if the dump has no auditions or no
-testimonies. The key, if lost, makes every backup unreadable: keep it in the
+testimonies, or if the schema check that follows the upload fails (below). The key, if lost, makes every backup unreadable: keep it in the
 password manager of both owners.
 
 The workflow reads its secrets (`PROD_DB_URL`, `SCW_ACCESS_KEY`,
@@ -29,6 +29,38 @@ A run that never starts (a disabled workflow, a schedule GitHub paused) fails
 nothing and emails nobody. Optional: a monitor outside GitHub that expects a
 call every night and alerts when none came for 36 hours; put its URL in the
 environment's secret `BACKUP_PING_URL` and each finished backup calls it.
+
+## Schema check after the backup
+
+The job's last step, once the backup is uploaded and the monitor told, is a
+schema check: the triggers on the tables of schemas `auth` and `public` must
+be the ones the migrations create, as `scripts/db-checks/triggers.json` lists
+them at the commit the run is on. A trigger the list lacks, a listed one that
+is missing, one running another function, or one disabled fails the step
+"Schema check: the triggers on auth and public tables are the migrations'
+own", and the log names it. The backup of that night is already kept: such
+a failure is about the database, not the backup.
+
+- The backup's `schema.sql` leaves schema `auth` out (`supabase db dump`
+  excludes it), so the step dumps `auth` and `public` again, schema only (no
+  row), with the same CLI and secret, and runs
+  `node scripts/db-checks/triggerList.mjs auth.sql public.sql` with the
+  runner's Node.js. The two files are fetched from the repository by git at
+  the run's commit, with no token: that works while the repository is public
+  (a private one needs `contents: read` and the token for that fetch).
+- A migration merged but not yet pushed to production shows up here as a
+  `missing` or `unknown` trigger until it is pushed.
+- The same list is held against the migrations by `npm run db:check` (step
+  `triggers`, CI's "Database from scratch"): a migration that adds, renames or
+  drops a trigger on those tables updates `triggers.json` in the same pull
+  request.
+- An `unknown` trigger on production: read its definition and its function
+  (`supabase db dump --schema auth`), then either write the migration that
+  creates it and list it, or drop it.
+
+Rehearsing the check on a local database: dump its two schemas
+(`docker exec supabase_db_<project_id> pg_dump -U postgres --schema-only
+--schema auth > auth.sql`, the same for `public`) and run the script on them.
 
 ## Restore drill (do it after setup, then every few months)
 
@@ -80,3 +112,8 @@ psql --single-transaction --variable ON_ERROR_STOP=1 \
 
 Then point the apps at it and check the migration history
 (`supabase migration list`).
+
+`schema.sql` holds no trigger on the tables of schema `auth` (the dump
+excludes that schema): recreate those `scripts/db-checks/triggers.json` lists
+from the migrations it names, then run the Backup workflow by hand, whose
+schema check compares the result with the list.
