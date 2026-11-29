@@ -3,6 +3,11 @@ import type { PublicTestimony } from "./testimonies";
 
 // ---- Admin RPC shapes --------------------------------------------------------
 
+/**
+ * An account a super admin may approve: its address is confirmed and it holds
+ * no role. `username` and `bio` are what the person wrote about themselves;
+ * the dates and the sign-in methods are the account's, which it cannot write.
+ */
 export interface PendingRegistration {
   user_id: string;
   email: string;
@@ -11,8 +16,12 @@ export interface PendingRegistration {
   username: string | null;
   bio: string | null;
   created_at: string;
+  email_confirmed_at: string;
+  /** Auth's providers of the account's identities: "email" (a password), "google"… */
+  providers: string[];
 }
 
+/** One role, with its account; `email` and `username` are null once the account is gone. */
 export interface RoleWithDetails {
   id: string;
   user_id: string;
@@ -20,6 +29,16 @@ export interface RoleWithDetails {
   created_at: string;
   email: string | null;
   username: string | null;
+  /** How the account signs in, as in PendingRegistration. */
+  providers: string[];
+}
+
+/** What a registration decision answers. `emailSent` is false when the
+ *  person could not be told by email (the decision stands). */
+export interface RegistrationDecision {
+  success: true;
+  action: "approved" | "declined";
+  emailSent: boolean;
 }
 
 /**
