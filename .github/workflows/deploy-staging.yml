@@ -154,6 +154,8 @@ jobs:
           ENV_ADMIN_MFA: ${{ vars.STAGING_ADMIN_MFA }}
           ENV_JWT_ALGS: ${{ vars.STAGING_JWT_ALGS }}
           ENV_JWT_ISSUER: ${{ vars.STAGING_JWT_ISSUER }}
+          # A limit the maintainer may change; empty: the API's default.
+          ENV_FORM_NETWORK_TOWN_HALLS_DAILY: ${{ vars.STAGING_FORM_NETWORK_TOWN_HALLS_DAILY }}
           SECRET_TURNSTILE_SECRET_KEY: ${{ secrets.STAGING_TURNSTILE_SECRET_KEY }}
         run: |
           url=$(scripts/deploy/scaleway.sh deploy)
