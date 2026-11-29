@@ -105,6 +105,9 @@ export const FORM_LIMITS = {
   siteDaily: 300 * rateLimitFactor,
   /** Town halls one visitor's calls go to in 24 hours. */
   visitorTownHallsDaily: 3 * rateLimitFactor,
+  /** Town halls the calls of one IPv6 /48 go to in 24 hours, its visitors
+   *  together (FORM_NETWORK_TOWN_HALLS_DAILY, 10 by default). */
+  networkTownHallsDaily: config.FORM_NETWORK_TOWN_HALLS_DAILY * rateLimitFactor,
 };
 
 /** A key of its own for each use, derived from the service role's key: the
@@ -339,10 +342,25 @@ export async function submitOnlineTestimony(
     p_site_daily_max: FORM_LIMITS.siteDaily,
     p_visitor_bucket_daily_max: FORM_LIMITS.visitorTownHallsDaily,
   };
-  let { data, error } = await client.rpc("submit_online_testimony", { ...args, ...place });
+  const networkTownHalls =
+    who.network === null ? {} : { p_network_bucket_daily_max: FORM_LIMITS.networkTownHallsDaily };
+  let { data, error } = await client.rpc("submit_online_testimony", {
+    ...args,
+    ...networkTownHalls,
+    ...place,
+  });
+  // A database whose function does not take the newest arguments yet (deploy
+  // order): each retry leaves out what an older function lacks, newest first,
+  // and the testimony is filed all the same.
+  if (error?.code === "PGRST202" && Object.keys(networkTownHalls).length > 0) {
+    log.warn(
+      { err: error },
+      "online testimony: no network town-hall limit in this database, the visitor's only",
+    );
+    ({ data, error } = await client.rpc("submit_online_testimony", { ...args, ...place }));
+  }
   if (error?.code === "PGRST202" && Object.keys(place).length > 0) {
-    // A database whose function does not take the place yet (deploy order):
-    // the testimony is filed all the same, its bucket stale for the job.
+    // Its bucket stale for the job.
     log.warn({ err: error }, "online testimony: no place arguments in this database, bucket stale");
     ({ data, error } = await client.rpc("submit_online_testimony", args));
   }

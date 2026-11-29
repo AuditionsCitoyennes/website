@@ -212,7 +212,57 @@ test("what the database is given: the report mode, the limits, keyed fingerprint
   // The visitor: keyed too; an IPv4 address has no wider network.
   assert.equal(a.p_visitor_key, fingerprint("online-form-visitor", "10.9.1.1"));
   assert.ok(!("p_network_key" in a));
+  assert.ok(!("p_network_bucket_daily_max" in a));
   assert.notEqual(a.p_visitor_key, fingerprint("online-testimony-quota", "10.9.1.1"));
+});
+
+test("an IPv6 visitor: its /48 is given, with the town halls its visitors may reach together", async () => {
+  await submit(form("ipv6@exemple.fr"), "2001:db8:a:1::5");
+  const [a] = calls;
+  assert.equal(a.p_visitor_key, service.visitorKeys("2001:db8:a:1::5").visitor);
+  assert.equal(a.p_network_key, service.visitorKeys("2001:db8:a:2::9").network);
+  assert.equal(a.p_visitor_bucket_daily_max, 3);
+  // FORM_NETWORK_TOWN_HALLS_DAILY, unset here: 10.
+  assert.equal(service.FORM_LIMITS.networkTownHallsDaily, 10);
+  assert.equal(a.p_network_bucket_daily_max, 10);
+});
+
+/** The bodies the API sent to submit_online_testimony, refused or not. */
+const submitBodies = () =>
+  db.requests
+    .filter((r) => r.url.pathname.endsWith("/rpc/submit_online_testimony"))
+    .map((r) => r.body as Row);
+
+test("a database whose function takes no network limit yet: the testimony is filed without it", async () => {
+  db.refuse = (_method, url, body) =>
+    url.pathname.endsWith("/rpc/submit_online_testimony") &&
+    "p_network_bucket_daily_max" in (body as Row)
+      ? { status: 404, code: "PGRST202", message: "Could not find the function" }
+      : null;
+  const before = submitBodies().length;
+  const res = await submit(form("ancienne@exemple.fr"), "2001:db8:c:1::5");
+  assert.equal(res.statusCode, 201);
+  const [first, retry] = submitBodies().slice(before);
+  assert.equal(first.p_network_bucket_daily_max, 10);
+  const rest = { ...first };
+  delete rest.p_network_bucket_daily_max;
+  // Everything else as asked, the network's own key and hourly limit kept.
+  assert.deepEqual(retry, rest);
+  assert.equal(retry.p_network_key, service.visitorKeys("2001:db8:c:1::5").network);
+  assert.equal(calls.length, 1);
+  assert.equal(db.tables.testimonies.length, 1);
+});
+
+test("an IPv4 visitor on such a database: one call, as it never carries the network limit", async () => {
+  db.refuse = (_method, url, body) =>
+    url.pathname.endsWith("/rpc/submit_online_testimony") &&
+    "p_network_bucket_daily_max" in (body as Row)
+      ? { status: 404, code: "PGRST202", message: "Could not find the function" }
+      : null;
+  const before = submitBodies().length;
+  const res = await submit(form("ipv4@exemple.fr"), "10.9.5.1");
+  assert.equal(res.statusCode, 201);
+  assert.equal(submitBodies().length - before, 1);
 });
 
 test("IPv6: each /64 a visitor, each /48 a network that holds them", () => {
