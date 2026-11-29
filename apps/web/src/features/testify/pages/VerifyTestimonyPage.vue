@@ -3,12 +3,17 @@ import {
   AUDITION_QUESTIONS,
   ONLINE_ANSWER_MAX,
   ONLINE_TESTIMONY_MAX,
+  cleanLine,
+  cleanText,
   composeAnswers,
+  editedText,
   parseAnswers,
+  sanitizeLine,
 } from "@ac/shared";
 import { onMounted, ref } from "vue";
 import { useRoute } from "vue-router";
 import { api, ApiError } from "@/shared/api/client";
+import { PRIVACY_EMAIL, mailto } from "@/shared/contact";
 import { useToast } from "@/shared/ui/toast/useToast";
 import { formatDateLong } from "@/shared/format/dates";
 import TestimonyText from "@/shared/testimony/TestimonyText.vue";
@@ -20,7 +25,6 @@ interface VerifyTestimonyData {
   person_info: string | null;
   content: string;
   verification_status: string | null;
-  created_at: string | null;
   audition: {
     title: string;
     location: string;
@@ -28,6 +32,12 @@ interface VerifyTestimonyData {
     /** Sent from the site's "Témoigner" form: published only once validated. */
     audition_en_ligne?: boolean;
   } | null;
+  /** « Valider »: pending, and the link at most 14 days old. */
+  can_validate: boolean;
+  /** « Supprimer »: pending at any age, validated for 14 days. */
+  can_delete: boolean;
+  /** A validated testimony the link can still delete: until when. */
+  delete_until: string | null;
 }
 
 interface Edits {
@@ -51,6 +61,20 @@ const editForm = ref({ person_name: "", person_info: "", content: "" });
 /** A testimony sent through the form: edited answer by answer (one per
  *  question, in order), and written back as one text. null: as one text. */
 const editAnswers = ref<string[] | null>(null);
+/** The corrections, as they will be published, differ from what was typed:
+ *  addresses and phone numbers were masked. */
+const masked = ref(false);
+/** « Supprimer mon témoignage » was pressed once on a validated testimony. */
+const confirmingDelete = ref(false);
+const privacyMail = mailto(PRIVACY_EMAIL, "Retrait de mon témoignage");
+/** The end of the deletion window is an instant: its day and its time. */
+const untilFmt = new Intl.DateTimeFormat("fr-FR", {
+  day: "numeric",
+  month: "long",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
 
 onMounted(async () => {
   if (!token) {
@@ -107,12 +131,25 @@ function saveEdit() {
     });
     return;
   }
-  // Staged client-side — sent to the server on "Valider" (the server sanitizes).
+  // Staged client-side, as they will be published: what is shown before
+  // « Valider » is what is sent, and what the server stores. A field left as
+  // it is stored keeps its stored text, as the server does.
+  const stored = testimony.value;
+  if (!stored) return;
+  const typed = editForm.value;
   pendingEdits.value = {
-    person_name: editForm.value.person_name,
-    person_info: editForm.value.person_info || null,
-    content: editForm.value.content,
+    person_name: editedText(typed.person_name, stored.person_name, sanitizeLine),
+    person_info: typed.person_info
+      ? editedText(typed.person_info, stored.person_info, sanitizeLine)
+      : null,
+    content: editedText(typed.content, stored.content),
   };
+  const next = pendingEdits.value;
+  masked.value = (["person_name", "person_info", "content"] as const).some((field) => {
+    const clean = field === "content" ? cleanText : cleanLine;
+    const kept = next[field] ?? "";
+    return kept !== (stored[field] ?? "") && kept !== clean(typed[field]);
+  });
   editing.value = false;
   toast({
     title: "Modifications enregistrées",
@@ -153,6 +190,7 @@ async function handleVerify() {
 
 async function handleReject() {
   processing.value = true;
+  confirmingDelete.value = false;
   try {
     await api.post(`/api/verify/${token}`, { action: "reject" }, false);
     completed.value = "rejected";
@@ -206,6 +244,54 @@ async function handleReject() {
           "Ce lien de vérification n'est plus valide ou le témoignage a déjà été traité."
         }}
       </p>
+      <p class="card-desc">
+        Pour faire retirer un témoignage publié, écrivez à
+        <a :href="privacyMail">{{ PRIVACY_EMAIL }}</a
+        >.
+      </p>
+      <RouterLink to="/" class="ac-btn ac-btn--outline">Retour à l'accueil</RouterLink>
+    </div>
+
+    <!-- Validated: the link still deletes it for 14 days -->
+    <div
+      v-else-if="testimony.verification_status !== 'pending' && !completed && testimony.can_delete"
+      class="card center-card"
+    >
+      <h1 class="card-title">Témoignage validé</h1>
+      <p class="card-desc">
+        Votre témoignage est publié. Vous pouvez encore le supprimer avec ce lien<template
+          v-if="testimony.delete_until"
+        >
+          jusqu'au {{ untilFmt.format(new Date(testimony.delete_until)) }}</template
+        >.
+      </p>
+      <p v-if="confirmingDelete" class="card-desc">
+        Il sera retiré du site. Cette suppression est définitive.
+      </p>
+      <div class="actions">
+        <template v-if="confirmingDelete">
+          <button
+            type="button"
+            class="ac-btn ac-btn--danger"
+            :disabled="processing"
+            @click="handleReject"
+          >
+            <span v-if="processing" class="spinner"></span>
+            Oui, supprimer
+          </button>
+          <button
+            type="button"
+            class="ac-btn ac-btn--outline"
+            :disabled="processing"
+            @click="confirmingDelete = false"
+          >
+            Annuler
+          </button>
+        </template>
+        <button v-else type="button" class="ac-btn ac-btn--danger" @click="confirmingDelete = true">
+          Supprimer mon témoignage
+        </button>
+      </div>
       <RouterLink to="/" class="ac-btn ac-btn--outline">Retour à l'accueil</RouterLink>
     </div>
 
@@ -218,6 +304,11 @@ async function handleReject() {
       <p class="card-desc">
         Ce témoignage a déjà été
         {{ testimony.verification_status === "verified" ? "validé" : "refusé" }}.
+        <template v-if="testimony.verification_status === 'verified'">
+          Le délai de 14 jours pour le supprimer avec ce lien est passé&nbsp;: pour le faire
+          retirer, écrivez à <a :href="privacyMail">{{ PRIVACY_EMAIL }}</a
+          >.
+        </template>
       </p>
       <RouterLink to="/" class="ac-btn ac-btn--outline">Retour à l'accueil</RouterLink>
     </div>
@@ -278,7 +369,13 @@ async function handleReject() {
     <template v-else>
       <header class="page-head">
         <h1>Vérification</h1>
-        <p class="lead">Veuillez vérifier et valider votre témoignage</p>
+        <p class="lead">
+          {{
+            testimony.can_validate
+              ? "Veuillez vérifier et valider votre témoignage"
+              : "Ce lien ne permet plus que de supprimer votre témoignage"
+          }}
+        </p>
       </header>
 
       <div class="card">
@@ -378,26 +475,39 @@ async function handleReject() {
             text-class="t-content"
           />
         </div>
+        <p v-if="pendingEdits && masked" class="t-note">
+          Les adresses email et les numéros de téléphone sont remplacés par «&nbsp;***&nbsp;»&nbsp;:
+          votre témoignage sera publié tel qu'il est affiché ici.
+        </p>
       </div>
 
+      <p v-if="!testimony.can_validate" class="notice">
+        Le délai de 14 jours pour valider ce témoignage est dépassé. Vous pouvez encore le
+        supprimer<template v-if="!testimony.audition?.audition_en_ligne"
+          >&nbsp;; sinon, il reste avec l'audition, sans la mention «&nbsp;Vérifié&nbsp;»</template
+        >.
+      </p>
+
       <div v-if="!editing" class="actions">
-        <button
-          type="button"
-          class="ac-btn ac-btn--primary"
-          :disabled="processing"
-          @click="handleVerify"
-        >
-          <span v-if="processing" class="spinner"></span>
-          Valider
-        </button>
-        <button
-          type="button"
-          class="ac-btn ac-btn--outline"
-          :disabled="processing"
-          @click="startEditing"
-        >
-          Modifier
-        </button>
+        <template v-if="testimony.can_validate">
+          <button
+            type="button"
+            class="ac-btn ac-btn--primary"
+            :disabled="processing"
+            @click="handleVerify"
+          >
+            <span v-if="processing" class="spinner"></span>
+            Valider
+          </button>
+          <button
+            type="button"
+            class="ac-btn ac-btn--outline"
+            :disabled="processing"
+            @click="startEditing"
+          >
+            Modifier
+          </button>
+        </template>
         <button
           type="button"
           class="ac-btn ac-btn--danger"
@@ -539,6 +649,22 @@ async function handleReject() {
   color: hsl(var(--foreground) / 0.88);
   line-height: var(--lh-body);
   white-space: pre-wrap;
+}
+
+.t-note {
+  font-size: var(--text-caption);
+  color: hsl(var(--muted-foreground));
+  margin-top: 0.8rem;
+}
+
+.notice {
+  padding: 0.7rem 0.85rem;
+  margin-bottom: 1.5rem;
+  border-radius: 0.6rem;
+  border: 1px solid hsl(var(--primary) / 0.2);
+  background: hsl(var(--primary) / 0.1);
+  color: hsl(var(--foreground));
+  font-size: var(--text-ui);
 }
 
 .edit-form {
