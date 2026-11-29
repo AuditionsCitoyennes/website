@@ -80,7 +80,7 @@
     "public.registration_candidates()",
     "public.release_unsent_online_testimonies(p_min_age interval)",
     "public.role_holders()",
-    "public.submit_online_testimony(p_email_hash text, p_person_name text, p_person_info text, p_content text, p_citycode text, p_location text, p_place jsonb, p_month date, p_title text, p_audition_content text, p_token uuid, p_place_unit text, p_place_path text[], p_locality_id text, p_lat double precision, p_lng double precision, p_place_precision text, p_geo_release text, p_quota_mode text, p_visitor_key text, p_network_key text, p_visitor_hourly_max integer, p_network_hourly_max integer, p_site_daily_max integer, p_visitor_bucket_daily_max integer)",
+    "public.submit_online_testimony(p_email_hash text, p_person_name text, p_person_info text, p_content text, p_citycode text, p_location text, p_place jsonb, p_month date, p_title text, p_audition_content text, p_token uuid, p_place_unit text, p_place_path text[], p_locality_id text, p_lat double precision, p_lng double precision, p_place_precision text, p_geo_release text, p_quota_mode text, p_visitor_key text, p_network_key text, p_visitor_hourly_max integer, p_network_hourly_max integer, p_site_daily_max integer, p_visitor_bucket_daily_max integer, p_network_bucket_daily_max integer)",
     "public.testimonies_write_guard()",
     "public.testimony_page(p_audition uuid, p_filters jsonb, p_after jsonb, p_limit integer)",
     "public.verify_testimony(p_action text, p_token text)"
