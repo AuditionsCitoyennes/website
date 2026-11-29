@@ -13,9 +13,13 @@ runs by hand only (Actions → **Deploy production** → Run workflow, branch
 - [Hosts and the switch](#hosts-and-the-switch)
 - [Accounts and keys](#accounts-and-keys) (once)
 - [The GitHub environment](#the-github-environment) (once)
+- [Supabase Auth settings](#supabase-auth-settings) (now, and on switch day)
 - [The rehearsal](#the-rehearsal) (before switch day)
 - [Switch day](#switch-day)
+- [After switch day](#after-switch-day)
 - [Rollback](#rollback)
+- [Turning on what ships off](#turning-on-what-ships-off)
+- [A super admin locked out](#a-super-admin-locked-out)
 - [Logs](#logs)
 - [The first week](#the-first-week)
 
@@ -151,6 +155,12 @@ on the first run.
 - **Publishable key** (`sb_publishable_…`) of the same page: public, for the
   site and the API.
 - The Send Email hook's secret comes on switch day (below).
+- **The plan.** The free plan's 500 MB of database and 5 GB of egress a
+  month are shared with the previous site until the cutover SQL (switch day,
+  step 9) closes the public key's direct reads. Now: the usage alerts on
+  database size and egress (Organization → Billing, or the project's
+  **Usage** page). Before launch: the Pro plan, or a spend cap that stops
+  well under what you accept to pay.
 
 ### Resend
 
@@ -193,8 +203,27 @@ here can change the production Worker without the production review.
   automated session working with someone's access.
 
 In the dashboard, once: **Always Use HTTPS** on, and no script injection on
-the zone (Rocket Loader, automatic Web Analytics off). The redirect rule of
-[Hosts and the switch](#hosts-and-the-switch).
+the zone (Rocket Loader, automatic Web Analytics, JavaScript detections off).
+The redirect rule of [Hosts and the switch](#hosts-and-the-switch). Access
+stays on the preview addresses (docs/staging.md, The gate).
+
+A rate-limiting rule in front of the API, before launch (**Security → WAF →
+Rate limiting rules → Create rule**):
+
+- Name: `api per visitor`
+- If incoming requests match: Field *URI Path*, Operator *starts with*,
+  Value `/api/`
+- With the same characteristics: *IP*
+- When rate exceeds: about 300 requests a minute (on the free plan, whose
+  rule counts over 10 seconds: 50 requests per 10 seconds)
+- Then: *Block*, for the shortest duration offered
+
+The API keeps its own limits per visitor behind it (the form, the place
+reads); this rule stops a flood before it costs a Worker request.
+
+**Workers Paid** before launch: the free plan stops serving the account's
+Workers at 100,000 requests a day, staging's included. Then, in
+**Notifications**, an alert on the Workers usage of the account.
 
 ### Mapbox
 
@@ -251,7 +280,12 @@ is public anyway.
 The API's whole configuration is in the workflow's Deploy step and these
 names: change it there, never in the Scaleway console (each deploy rewrites
 the container from the workflow). `EMAIL_MODE` is not set: production sends
-for real.
+for real. The limits the maintainer may change (docs/feature-flags.md, such
+as `FORM_NETWORK_TOWN_HALLS_DAILY`) keep their defaults in production: the
+workflow does not pass them, so changing one is a change to its Deploy step.
+The site's build options (`PROD_VITE_*`) take effect at the next site deploy,
+the API's at the next API deploy: [Turning on what ships off](#turning-on-what-ships-off)
+says in which order.
 
 To rotate a key: create the new one, `gh secret set` it, run the workflow for
 the part that uses it, then revoke the old one. The proxy secret: `target:
@@ -271,6 +305,47 @@ Settings → **Environments → New environment** `production`:
 - **Allow administrators to bypass configured protection rules**: off.
 - **Environment secrets**: the `PROD_*` secrets above. None at repository
   level.
+
+## Supabase Auth settings
+
+The live project's **Authentication** pages. Read each value first and write
+it down: it is the way back. Both sites sign in through this one Auth, so the
+settings come in two steps.
+
+**Now**, while the previous site still runs (none of these disturbs it):
+
+| Setting | Value | Why |
+|---|---|---|
+| Minimum password length, required characters | 8, with lowercase, uppercase and digits | What both sites already ask for a new password. Raised on switch day |
+| Leaked password protection | On, if the plan offers it | |
+| Email OTP length | 8 | |
+| Email OTP expiry | 3600 s, no less | It is also the life of the confirmation, recovery and approval emails' links (an approval sends a choose-your-password link): shorter, people meet dead links |
+| Providers | Email, and Google only | |
+| Manual linking | Off | |
+| Allow users without an email | Off | |
+| Anonymous sign-ins | Off | |
+| Confirm email | On | |
+| JWT expiry | 3600 s or less | A token stays valid that long after its account loses a role |
+| Redirect URLs | Add the public origin's three pages, exact (switch day, step 0), and the rehearsal host's (The rehearsal) | Without them, approval links, confirmations and Google sign-ins land on the Site URL, which is the previous site's |
+
+No setting locks an account after failed sign-ins: what stands in for it is
+the second factor required for admins and Auth's captcha
+([Turning on what ships off](#turning-on-what-ships-off)).
+
+**On switch day** (step 7), once the public names serve the new site:
+
+| Setting | Value | Why it waits |
+|---|---|---|
+| Site URL | `https://www.auditionscitoyennes.com` | It is the previous site's until then |
+| Redirect URLs | The public origin's three pages only: the previous site's, the rehearsal host's, `localhost` and any preview entry removed | |
+| Minimum password length | 12 | The new site asks 12 for a new password; the previous site's forms ask 8 and would fail on a longer rule |
+| Secure password change | On | |
+| Captcha | On, Cloudflare Turnstile, with the widget's secret | The previous site's forms send no captcha token; the new site's do once its build has the site key |
+| Send Email hook | HTTPS, `<PROD_API_ORIGIN>/api/hooks/send-email`, a newly generated secret | The previous site's emails until then |
+| Rate limit for emails | Set on purpose, under what the Resend plan sends in an hour | |
+
+Never a wildcard host in the Redirect URLs (a `*.workers.dev`, a
+`*.vercel.app`): Auth sends the session to any address the list matches.
 
 ## The rehearsal
 
@@ -312,13 +387,39 @@ production's token.
    summary gives it; see [Rollback](#rollback)). Both green, then deploy
    forward again.
 
+5. The cutover SQL, on staging. Staging runs no previous site: its database
+   takes the file now, and keeps it. Supabase, **staging** project → **SQL
+   Editor** → a new query: the whole of
+   `supabase/cutover/20990101000000_tighten_policies_apply_on_cutover.sql`,
+   Run. It answers with no error, or with one and nothing applied (its header
+   says why it may stop).
+   - *Check*: walk https://staging.auditionscitoyennes.com as in 3 (the map,
+     an audition, the form and its link from « Emails de test », sign-in,
+     the admin screens as an admin and as a super admin, the registrations, a
+     `/verifier/…` link sent before), then the public key's refusal (below).
+   - *Undo*: the same way, with
+     `supabase/cutover/20990101000000_tighten_policies_apply_on_cutover_undo.sql`.
+
+   The public key's refusal, from your machine (the key is the project's
+   publishable key, public anyway):
+
+   ```bash
+   curl -s "https://<project ref>.supabase.co/rest/v1/auditions?select=id&limit=1" \
+     -H "apikey: <publishable key>"
+   curl -s "https://<project ref>.supabase.co/rest/v1/rpc/testimony_for_verification" \
+     -H "apikey: <publishable key>" -H "content-type: application/json" -d '{"p_token": "x"}'
+   ```
+
+   Each answers `"code":"42501"` and « permission denied ». Before the file,
+   the first answers a row.
+
 A failure here costs nothing: the public names still point at the previous
 site.
 
 ## Switch day
 
-In this order. Each step says how to check it and how to undo it. Until the
-cutover SQL (below) runs, the whole day can be undone.
+In this order. Each step says how to check it and how to undo it. The whole
+day can be undone: after step 9, its undo file comes first.
 
 **0. A few days before.** Tell the admins and volunteers: the new admin, a
 possible new sign-in, the date. Set the redirect rule
@@ -333,9 +434,14 @@ drill of docs/backups.md is done once before this day.
 **2. The database is ready.** The migrations meant for the live project are
 applied there (Supabase → Database → Migrations lists the same versions as
 `supabase/migrations`). The previous site keeps working on them (each
-migration pull request says how it was checked and how it is undone).
+migration pull request says how it was checked and how it is undone). Its two
+functions are the repository's current ones
+(`supabase functions deploy handle-registration send-verification-email`,
+staging first), so that its approvals follow the same rules as the new admin's.
 
-**3. The rehearsal is green on the commit you deploy** (above).
+**3. The rehearsal is green on the commit you deploy** (above), the
+cutover SQL included on staging, and the « Database from scratch » run of
+that commit is green (it runs `npm run db:check -- cutover`).
 
 **4. Note the DNS records.** Cloudflare → DNS → Records: write down every
 record of `auditionscitoyennes.com` and of `www` that the previous site uses
@@ -388,8 +494,8 @@ origin's three pages, nothing else. Then **Auth Hooks → Send Email hook**,
 type HTTPS, URL = `<PROD_API_ORIGIN>/api/hooks/send-email`, **Generate secret**:
 `gh secret set PROD_SEND_EMAIL_HOOK_SECRET --env production`, run
 `target: api`, and only then enable the hook. The other Auth settings meant for
-this day (password length 12, secure password change, the captcha once the
-forms send it, the email rate limit set on purpose) go in the same visit.
+this day ([Supabase Auth settings](#supabase-auth-settings), the second
+table) go in the same visit.
 
 - *Check*: a password reset for your own account sends an email whose link
   opens `https://www.auditionscitoyennes.com/reset-password`; a sign-up
@@ -399,19 +505,75 @@ forms send it, the email rate limit set on purpose) go in the same visit.
 
 **8. Watch for an hour**: [Logs](#logs), a real testimony, a sign-in.
 
-**Later, in a following pull request: the cutover SQL.** Once the previous
-site is off and nothing uses the public key's direct table access any more,
-the public key loses that access; staging first, then the live project. That
-file and its check come in a later pull request, with their own steps added
-here. From then on, step 5's undo no longer brings the previous site back.
+**9. The cutover SQL.** The public key and signed-in tokens lose every
+access to the data; the new site does not notice (its pages go through the
+API, which uses the service role), the previous site's pages stop.
 
-**Last, after a calm period:** delete the Vercel project; undeploy the
-previous site's edge functions (`handle-registration`,
-`send-verification-email`, `analyze-audition`); move the project to its
-asymmetric signing keys only, revoke the legacy keys, and set
-`PROD_JWT_ALGS=ES256`; remove the rehearsal host's DNS record if any is left
-and its Redirect URLs. Each of these removes a way back: do them only once
-the new site has run without needing one.
+- *Before*: step 6 is done (the public names no longer reach the previous
+  site; what still reaches it, its own `*.vercel.app` address or an open tab,
+  stops reading here), the API's `/health` asked with the proxy's secret says
+  `serviceRole: true` (the deploy checks it), and staging took the file at the
+  rehearsal.
+- *Apply*: Supabase, **live** project → **SQL Editor** → a new query: the
+  whole of `supabase/cutover/20990101000000_tighten_policies_apply_on_cutover.sql`,
+  Run. One transaction: an error leaves nothing applied (a lock not obtained
+  in 200 ms: run it again; anything else: stop, the live database is not what
+  the file expects).
+- *Check*: in a private window on the public host, the map down to a place,
+  an audition, the « Témoigner » form with your own address and its link, a
+  `/verifier/…` link the previous site sent, sign-in, the admin screens as an
+  admin and as a super admin, the registrations. Then the public key's
+  refusal of [The rehearsal](#the-rehearsal), step 5, with the live project's
+  ref and key. What stops for an open tab of the previous site, each with
+  « permission denied »: its public pages (auditions, testimonies, counts,
+  topics), its verification page (the three by-token functions), its admin
+  (role checks, lists, every direct write, registrations, roles, journal).
+- *Undo*: the same way, with
+  `supabase/cutover/20990101000000_tighten_policies_apply_on_cutover_undo.sql`:
+  the previous site's access comes back as before. To bring the previous
+  site back after this step, this undo comes before step 5's.
+
+**10. The previous site's functions.** Supabase, live project → **Edge
+Functions**: delete `handle-registration`, `send-verification-email` and
+`analyze-audition`. They run with the service role, so the cutover SQL did
+not stop them; nothing of the new site calls them.
+
+- *Check*: the Edge Functions page lists none; an approval from the new
+  admin still sends its email (the API sends it).
+- *Undo*: deploy them again from `supabase/functions`
+  (`supabase functions deploy <name> --project-ref <live ref>`).
+
+Then ask for a pull request that removes `supabase/functions` from the
+repository.
+
+## After switch day
+
+Each of these removes a way back: do them in this order, once the new site
+has run for a calm period without needing one.
+
+1. **The cutover in the history.** A pull request moves the cutover file into
+   `supabase/migrations` under a version of the day it was applied (the SQL
+   editor records none), removes its undo
+   and the database checks of the previous site (`oldApp`, `oldAppLimits`,
+   `cutover`), and updates `scripts/db-checks/allowlist.json` to what the
+   public key holds now: nothing. Once merged,
+   `supabase migration repair --status applied <that version>` on staging and
+   on the live project, so that their histories are the repository's again.
+   Until then, a new migration grants nothing to `anon` or `authenticated`.
+2. **Delete the Vercel project** of the previous site.
+3. **The signing keys.** Supabase → Project Settings → **JWT Keys**: make the
+   asymmetric key the current one; wait an hour (the JWT expiry), so that the
+   tokens signed with the legacy secret have expired; then
+   `gh variable set PROD_JWT_ALGS --body ES256` and run `target: api`; then
+   revoke the legacy JWT secret, and in **API Keys** disable the legacy `anon`
+   and `service_role` keys. Signed-in people may have to sign in again.
+4. **HSTS.** A pull request raises `Strict-Transport-Security` in
+   `apps/web/public/_headers` to `max-age=15552000; includeSubDomains` (six
+   months, every name of the zone, staging's included, served over HTTPS
+   only). A browser keeps the rule for that long whatever is deployed later:
+   it is the last step for that reason.
+5. **The rehearsal host**: its DNS record if any is left, and its Redirect
+   URLs if any.
 
 ## Rollback
 
@@ -421,7 +583,9 @@ the namespace → `api` → its tags). It deploys that image by its digest,
 without a build, and runs the same checks. The registry keeps the latest
 `PROD_KEEP_TAGS` images (30). Migrations are not rolled back: roll back only
 to an image that works on the database as it is now, usually the deploy just
-before.
+before. Once the cutover SQL is applied, that means an image of a commit that
+holds `apps/api/src/noCallerClients.test.ts`: an older API reads some data
+with the public key, which then reads nothing.
 
 **Site.** Run it, `target: site`, `worker_version` = a version id (each site
 deploy's summary gives the one it made current; also Cloudflare → Workers &
@@ -433,6 +597,77 @@ than the last rotation.
 
 **Both**: `target: both` with both inputs. **Forward again**: run with no
 input (staging's commit) or with the commit.
+
+## Turning on what ships off
+
+Each of these is off until set, and each has an order.
+
+**The captcha** (Cloudflare Turnstile). Cloudflare → **Turnstile → Add
+widget**, hostnames the public host and the rehearsal host. Then, in this
+order: the site key to `PROD_VITE_TURNSTILE_SITE_KEY` and a site deploy (the
+forms send a token from then on); the secret to `PROD_TURNSTILE_SECRET_KEY`
+and an API deploy (the form needs a token from then on: the other way round,
+every testimony is refused); on switch day, the same secret in Auth's captcha
+setting ([Supabase Auth settings](#supabase-auth-settings)). *Undo*: the same
+steps backwards.
+
+**The second factor for admins.** Supabase → Authentication → **Multi-Factor**:
+TOTP on. Every admin enrols a factor from « Mon compte » (it works from a
+password or Google session). Then `gh variable set PROD_ADMIN_MFA --body required`
+and run `target: api`: from then on an account holding a role reaches the
+admin screens only with its code (docs/feature-flags.md). *Undo*:
+`gh variable delete PROD_ADMIN_MFA`, `target: api`.
+
+**The daily purge.** Once the migrations of the live project include
+`20261127110300_retention.sql`: in the SQL editor, `select public.purge_expired();`
+answers what it would remove (a dry run: nothing changes). When the counts
+are what you expect, Database → Extensions: `pg_cron` on, then once:
+
+```sql
+select cron.schedule('purge-expired', '17 3 * * *', $$select public.purge_expired(false)$$);
+```
+
+It runs every night at 03:17 UTC and removes what is kept past its stated
+period (the function's header in the migration lists each): unvalidated
+testimonies of the form after 15 days, the form's counts, journal lines after
+a year, and accounts that hold no role and never confirmed their address,
+48 hours after their creation. *Check*, the next day:
+`select status, return_message from cron.job_run_details order by start_time desc limit 3;`.
+*Undo*: `select cron.unschedule('purge-expired');`.
+
+## A super admin locked out
+
+In the live project's dashboard, which does not depend on the site:
+
+- **A forgotten password**: Authentication → Users → the account → *Send
+  password recovery*. The email links to the site's `/reset-password`.
+- **A lost second factor**, with `PROD_ADMIN_MFA=required`: SQL Editor,
+  with the account's address:
+
+  ```sql
+  delete from auth.mfa_factors
+   where user_id = (select id from auth.users where email = '<address>');
+  ```
+
+  The person signs in with the password, then enrols a new factor from « Mon
+  compte ». If every admin is locked out at once: `gh variable delete
+  PROD_ADMIN_MFA`, `target: api`, and set it again once they have enrolled.
+- **The only super admin's address is lost** (no recovery email reaches
+  them; the database never lets the last super admin's role or account go):
+  someone the owners trust signs up on the site and confirms their address,
+  then, in the SQL editor, with that address:
+
+  ```sql
+  insert into public.user_roles (user_id, role)
+  select id, 'super_admin' from auth.users
+   where email = '<address>' and email_confirmed_at is not null;
+  select public.insert_audit_log(null, 'registration_approved', 'user', id::text,
+           '{"note": "super admin restored from the SQL editor"}'::jsonb)
+    from auth.users where email = '<address>';
+  ```
+
+  The role applies within ten seconds (the API keeps roles that long). The
+  new super admin can then remove the old account's role from the admin.
 
 ## Logs
 
