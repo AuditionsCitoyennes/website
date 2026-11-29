@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import timers from "node:timers/promises";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type {
@@ -76,18 +77,82 @@ async function approveRegistration(
 }
 
 /**
- * A password no one knows, for an account about to be approved: whoever set
- * the one it had (the person, or someone who signed up with their address
- * first) chooses a new one through the emailed link. 32 random bytes, after
- * one character of each class a password policy may require.
+ * A password no one knows: the account's owner chooses one through the
+ * emailed link. 32 random bytes, after one character of each class a password
+ * policy may require.
  */
 const unknownPassword = () => `Aa1-${randomBytes(32).toString("base64url")}`;
 
+/** Replaces the account's password; Auth then ends every session of the account. */
 async function replacePassword(userId: string): Promise<void> {
   const { error } = await adminClient.auth.admin.updateUserById(userId, {
     password: unknownPassword(),
   });
   if (error) throw new Error(`password replacement: ${error.message}`);
+}
+
+/**
+ * How long an Auth request already under way may still take to land. Auth
+ * checks a session or a ban when a request arrives, then hashes a password
+ * before it writes: a sign-in or a password change accepted just before a ban
+ * or a replacement lands just after it.
+ */
+const AUTH_SETTLE_MS = 3_000;
+
+/**
+ * The ban that closes an account while it is approved: longer than the
+ * approval can last (every call to Auth and the database has a time limit),
+ * so that it ends by itself if the approval stops halfway; lifted at the end.
+ */
+const CLOSED_FOR = "600s";
+
+async function setBan(userId: string, duration: string): Promise<void> {
+  const { error } = await adminClient.auth.admin.updateUserById(userId, {
+    ban_duration: duration,
+  });
+  if (error) throw new Error(`ban ${duration}: ${error.message}`);
+}
+
+/**
+ * Runs `approval` once the account has no session left and a password no
+ * one knows, with no sign-in possible in between. Banned, the account can
+ * neither sign in nor refresh a session; once the sign-ins already under way
+ * have landed, its password is replaced, which ends its sessions; once the
+ * password changes those sessions had under way have landed, it is replaced
+ * again. The ban is lifted at the end, unless the account was banned before.
+ */
+async function whileClosed<T>(
+  req: FastifyRequest,
+  userId: string,
+  bannedBefore: boolean,
+  approval: () => Promise<T>,
+): Promise<T> {
+  if (!bannedBefore) await setBan(userId, CLOSED_FOR);
+  try {
+    await timers.setTimeout(AUTH_SETTLE_MS);
+    await replacePassword(userId);
+    await timers.setTimeout(AUTH_SETTLE_MS);
+    await replacePassword(userId);
+    return await approval();
+  } finally {
+    if (!bannedBefore) {
+      // Not lifted: it ends by itself (CLOSED_FOR).
+      await setBan(userId, "none").catch((e) => req.log.warn({ err: e, userId }, "ban not lifted"));
+    }
+  }
+}
+
+/** What Auth says of the account: whether it is banned now, how it signs in; null once deleted. */
+async function authAccount(
+  userId: string,
+): Promise<{ banned: boolean; providers: string[] } | null> {
+  const { data, error } = await adminClient.auth.admin.getUserById(userId);
+  if (error?.status === 404) return null;
+  if (error) throw new Error(`account read: ${error.message}`);
+  return {
+    banned: Date.parse(data.user.banned_until ?? "") > Date.now(),
+    providers: (data.user.identities ?? []).map((i) => i.provider),
+  };
 }
 
 /** The link that signs the account in once to choose its password. */
@@ -119,9 +184,10 @@ async function oneDecisionAt<T>(userId: string, decide: () => Promise<T>): Promi
 
 /**
  * Approve, in this order: the database says the account can be approved
- * (dry run); a password it has is replaced; the database gives the role and
- * ends the account's sessions; the journal; then the email (a link to choose
- * the password, or where to sign in with Google).
+ * (dry run); an account with a password is closed (whileClosed: no session
+ * left, a password no one knows); the database gives the role and ends the
+ * account's sessions; the journal; then the email (a link to choose the
+ * password, or where to sign in).
  */
 async function approve(
   req: FastifyRequest,
@@ -130,12 +196,17 @@ async function approve(
 ): Promise<RegistrationDecision | FastifyReply> {
   const check = await approveRegistration(userId, true);
   if (check.outcome !== "approvable") return notDecidable(reply, check.outcome);
-  if (check.has_password) await replacePassword(userId);
+  const account = await authAccount(userId);
+  if (!account) return notDecidable(reply, "not_found");
 
-  const done = await approveRegistration(userId, false);
+  const give = () => approveRegistration(userId, false);
+  const done = check.has_password
+    ? await whileClosed(req, userId, account.banned, give)
+    : await give();
   if (done.outcome !== "approved") return notDecidable(reply, done.outcome);
   invalidateRoles(userId);
-  // A password set between the two reads: replaced too (no session survived the approval).
+  // A password set from one of its sessions between the two reads: replaced
+  // too, and those sessions end with it.
   if (done.has_password && !check.has_password) await replacePassword(userId);
   if (!done.sessions_ended) req.log.warn({ userId }, "approval: sessions not ended");
 
@@ -151,7 +222,7 @@ async function approve(
   let emailSent = true;
   try {
     const link = done.has_password ? await choosePasswordLink(email) : null;
-    await sendApprovalEmail(email, done.username ?? "", link);
+    await sendApprovalEmail(email, done.username ?? "", link, account.providers.includes("google"));
   } catch (e) {
     emailSent = false;
     req.log.warn({ err: e }, "approval email failed");
@@ -236,10 +307,11 @@ export default async function adminRoutes(app: FastifyInstance) {
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues[0]?.message ?? "Requête invalide");
     }
-    const userId = req.params.userId;
-    if (!UUID.safeParse(userId).success) {
+    if (!UUID.safeParse(req.params.userId).success) {
       return reply.badRequest("Identifiant utilisateur invalide");
     }
+    // One spelling of the id, for the one-decision-at-a-time rule and the own-account check.
+    const userId = req.params.userId.toLowerCase();
     if (!hasServiceRole) return noServiceRole(reply);
 
     const { action } = parsed.data;

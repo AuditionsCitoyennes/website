@@ -3,7 +3,9 @@ import { FakeDb, SUPABASE_URL, type Row } from "./fakes";
 
 // In-process stand-ins for what a registration decision talks to, over
 // testing/fakes.ts's FakeDb, for node:test: Auth's accounts (GoTrue's admin
-// routes: a password replaced, an account deleted, a recovery link made),
+// routes: an account read, banned or unbanned, its password replaced, which
+// ends its sessions, deleted; a recovery link made; requests of the account's
+// own sessions still under way, which land when the API waits for them),
 // the four server functions of the registrations (approve_registration,
 // registration_candidates, role_holders, audit_entries) as their migration
 // defines them, the journal, and Resend. Every effect is written down in
@@ -26,6 +28,8 @@ export interface FakeAccount {
   unverifiedIdentity: boolean;
   /** How many sessions the account has open. */
   sessions: number;
+  /** Until when Auth refuses its sign-ins and refreshes. */
+  bannedUntil: string | null;
   createdAt: string;
 }
 
@@ -38,9 +42,13 @@ export interface SentEmail {
 
 export class FakeAccounts {
   accounts = new Map<string, FakeAccount>();
-  /** Every effect, in order: "password <id>", "approve <id>", "delete <id>",
-   *  "link <email>", "audit <action>", "email <to>". */
+  /** Every effect, in order: "ban <id>", "unban <id>", "settle", "password <id>",
+   *  "approve <id>", "delete <id>", "link <email>", "audit <action>", "email <to>",
+   *  and what a request under way writes when it lands. */
   events: string[] = [];
+  /** Requests to Auth already under way (a sign-in, a session's password
+   *  change): each lands at the API's next wait for them (settle). */
+  underWay: (() => void)[] = [];
   emails: SentEmail[] = [];
   audit: Row[] = [];
   /** Arguments audit_entries was called with. */
@@ -78,6 +86,15 @@ export class FakeAccounts {
     this.auditPages = [];
     this.resendStatus = 200;
     this.linkFails = false;
+    this.underWay = [];
+  }
+
+  /** The API waits for Auth's requests under way: they land now, in the order they started. */
+  settle(): void {
+    this.events.push("settle");
+    const landing = this.underWay;
+    this.underWay = [];
+    for (const land of landing) land();
   }
 
   /** An account, confirmed with a password unless told otherwise; a session of it signs in. */
@@ -93,6 +110,7 @@ export class FakeAccounts {
       providers: ["email"],
       unverifiedIdentity: false,
       sessions: 1,
+      bannedUntil: null,
       createdAt: new Date().toISOString(),
       ...fields,
     };
@@ -186,13 +204,29 @@ export class FakeAccounts {
           { status: 404 },
         );
       if (!a) return missing();
+      const asUser = () => ({
+        id: a.id,
+        email: a.email,
+        banned_until: a.bannedUntil,
+        identities: a.providers.map((provider) => ({ id: randomUUID(), provider })),
+      });
+      if (req.method === "GET") return Response.json(asUser());
       if (req.method === "PUT") {
-        const body = (await req.json()) as { password?: string };
+        const body = (await req.json()) as { password?: string; ban_duration?: string };
+        if (body.ban_duration === "none") {
+          a.bannedUntil = null;
+          this.events.push(`unban ${a.id}`);
+        } else if (body.ban_duration !== undefined) {
+          const seconds = Number(/^(\d+)s$/.exec(body.ban_duration)?.[1]);
+          a.bannedUntil = new Date(Date.now() + seconds * 1000).toISOString();
+          this.events.push(`ban ${a.id}`);
+        }
         if (body.password !== undefined) {
           a.password = body.password;
+          a.sessions = 0;
           this.events.push(`password ${a.id}`);
         }
-        return Response.json({ id: a.id, email: a.email });
+        return Response.json(asUser());
       }
       if (req.method === "DELETE") {
         this.accounts.delete(a.id);
