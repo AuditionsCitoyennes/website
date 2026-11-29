@@ -394,18 +394,18 @@ export async function sendLink(
   const current = t.verification_token;
   const claimedAt = new Date();
   const claim = claimedAt.toISOString();
-  const { data: claimed, error } = await client
+  const cutoff = new Date(claimedAt.getTime() - LINK_REISSUE_GAP_MS).toISOString();
+  const claiming = client
     .from("testimonies")
     .update({ verification_issued_at: claim })
     .eq("id", t.id)
     .eq("verification_status", "pending")
-    .eq("verification_token", current)
-    .or(
-      `verification_issued_at.is.null,verification_issued_at.lt.${quoted(
-        new Date(claimedAt.getTime() - LINK_REISSUE_GAP_MS).toISOString(),
-      )}`,
-    )
-    .select("id");
+    .eq("verification_token", current);
+  const { data: claimed, error } = await (
+    !t.verification_issued_at
+      ? claiming.is("verification_issued_at", null)
+      : claiming.lt("verification_issued_at", cutoff)
+  ).select("id");
   if (error) return { sent: false, reason: "failed", error: "Le lien n'a pas pu être envoyé" };
   if (!claimed?.length) return { sent: false, reason: "recent" };
 
