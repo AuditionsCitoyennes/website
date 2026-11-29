@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { aliasOf, jsonc, siteHosts, stagingApiOrigin, stagingHosts } from "./productionSite";
+import {
+  aliasOf,
+  checkProductionWorker,
+  jsonc,
+  siteHosts,
+  stagingApiOrigin,
+  stagingHosts,
+} from "./productionSite";
 
 const SCRIPT = fileURLToPath(new URL("./productionSite.ts", import.meta.url));
 const WRANGLER = fileURLToPath(new URL("../../apps/web/wrangler.jsonc", import.meta.url));
@@ -135,6 +144,44 @@ test("staging's API address: the top-level API_ORIGIN of the repository's wrangl
   );
 });
 
+test("the production Worker's settings: the repository's pass, a file without them is refused", () => {
+  const text = readFileSync(WRANGLER, "utf8");
+  checkProductionWorker(text);
+  const config = jsonc(text) as Record<string, unknown> & {
+    env: { production: Record<string, unknown> };
+  };
+  const without = (change: (c: typeof config) => void) => {
+    const copy = structuredClone(config);
+    change(copy);
+    return JSON.stringify(copy);
+  };
+  // The file as it was before production had settings of its own: the top
+  // level alone, staging's host and preview addresses with it.
+  assert.throws(
+    () => checkProductionWorker(without((c) => delete (c as { env?: unknown }).env)),
+    /no production Worker settings/,
+  );
+  assert.throws(
+    () => checkProductionWorker(without((c) => (c.env.production.name = "auditions-staging"))),
+    /env\.production\.name is not auditions-production/,
+  );
+  for (const change of [
+    (c: typeof config) => delete c.env.production.routes,
+    (c: typeof config) =>
+      (c.env.production.routes = [{ pattern: "x.example.org", custom_domain: true }]),
+    (c: typeof config) => (c.env.production.route = "x.example.org/*"),
+    (c: typeof config) => (c.route = "x.example.org/*"),
+  ]) {
+    assert.throws(() => checkProductionWorker(without(change)), /routes: \[\]` and no `route`/);
+  }
+  for (const change of [
+    (c: typeof config) => delete c.env.production.workers_dev,
+    (c: typeof config) => (c.env.production.preview_urls = true),
+  ]) {
+    assert.throws(() => checkProductionWorker(without(change)), /workers_dev and preview_urls/);
+  }
+});
+
 test("the command: key=value lines for GITHUB_OUTPUT, or one error line and exit 1", () => {
   const run = (env: Record<string, string>) =>
     spawnSync(process.execPath, ["--import", "tsx", SCRIPT, "hosts", WRANGLER], {
@@ -150,4 +197,29 @@ test("the command: key=value lines for GITHUB_OUTPUT, or one error line and exit
   const refused = run({ PROD_SITE_HOST: "www.example.org" });
   assert.equal(refused.status, 1);
   assert.equal(refused.stdout, "::error::PROD_REHEARSAL_HOST is not set (docs/production.md)\n");
+});
+
+test("the worker command: one line and exit 0, or one error line and exit 1", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ac-site-test-"));
+  try {
+    const run = (file: string) =>
+      spawnSync(process.execPath, ["--import", "tsx", SCRIPT, "worker", file], {
+        encoding: "utf8",
+      });
+    const ok = run(WRANGLER);
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    const old = join(dir, "wrangler.jsonc");
+    writeFileSync(
+      old,
+      '{ "name": "auditions-staging", "routes": [{ "pattern": "a.example.org", "custom_domain": true }] }',
+    );
+    const refused = run(old);
+    assert.equal(refused.status, 1);
+    assert.equal(
+      refused.stdout,
+      "::error::no production Worker settings (env.production of apps/web/wrangler.jsonc) (docs/production.md)\n",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
