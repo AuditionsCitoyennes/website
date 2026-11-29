@@ -6,6 +6,7 @@ import { api, ApiError } from "@/shared/api/client";
 import { useToast } from "@/shared/ui/toast/useToast";
 import { PENDING_REGISTRATIONS_KEY } from "./usePendingRegistrations";
 import { useAuthStore } from "@/features/auth";
+import { signInMethods } from "./signInMethods";
 
 const { toast } = useToast();
 const auth = useAuthStore();
@@ -50,11 +51,14 @@ defineExpose({ refresh: fetchRoles });
 
     <div v-if="roles.length > 0" class="list">
       <div v-for="role in roles" :key="role.id" class="row">
-        <div>
+        <!-- The address names the account; its name is what it typed itself. -->
+        <div class="row-info">
           <p class="row-name">
-            {{ role.username || "Sans nom" }}{{ role.user_id === auth.user?.id ? " (Moi)" : "" }}
+            {{ role.email ?? "Compte supprimé"
+            }}{{ role.user_id === auth.user?.id ? " (Moi)" : "" }}
           </p>
-          <p class="row-email">{{ role.email }}</p>
+          <p v-if="role.username" class="row-meta">Nom déclaré : {{ role.username }}</p>
+          <p v-if="role.email" class="row-meta">Connexion : {{ signInMethods(role.providers) }}</p>
           <span class="chip">{{ role.role }}</span>
         </div>
         <button
@@ -103,16 +107,25 @@ defineExpose({ refresh: fetchRoles });
   background: hsl(var(--muted));
 }
 
+.row-info {
+  min-width: 0;
+}
+
 .row-name {
   font-weight: 600;
   font-size: var(--text-body);
   color: hsl(var(--foreground));
+  overflow-wrap: anywhere;
 }
 
-.row-email {
+.row-meta {
   font-size: var(--text-ui);
   color: hsl(var(--muted-foreground));
-  margin-bottom: 0.3rem;
+  overflow-wrap: anywhere;
+}
+
+.row-info .chip {
+  margin-top: 0.3rem;
 }
 
 .empty {

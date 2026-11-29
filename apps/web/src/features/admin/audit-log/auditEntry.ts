@@ -1,5 +1,5 @@
 import type { AuditAction, AuditLogRow } from "@ac/shared";
-import { formatDateShort } from "@/shared/format/dates";
+import { formatDateShort } from "../../../shared/format/dates";
 
 // One entry of the audit log, read for the table: what was done, by whom, the
 // details line, and the audition it is about. Pure functions of the row.
@@ -52,21 +52,15 @@ export function actionLabel(action: string): string {
   return Object.hasOwn(ACTION_LABELS, action) ? ACTION_LABELS[action as AuditAction] : action;
 }
 
-/** Who did it. Without an account behind the entry it is the witness (their
- *  verification link) or, for everything else, an account deleted since: the
- *  entry outlives its author, whose id is then cleared. */
+/** Who did it: the account the database ties the entry to. An entry without
+ *  one is the witness's (their verification link), a visitor's (the form), or
+ *  one whose author's account was deleted since; the metadata, written with
+ *  the entry, never names its author. */
 export function actorLabel(entry: AuditLogRow): string {
   if (entry.user_email) return entry.user_email;
   if (WITNESS_ACTIONS.includes(entry.action)) return "Témoin (lien de vérification)";
-  // The audition a witness's withdrawal left empty, deleted with it.
-  if ((entry.metadata as Record<string, unknown> | null)?.by_witness === true) {
-    return "Témoin (lien de vérification)";
-  }
   if (entry.action === "testimony_submitted") return "Visiteur (formulaire Témoigner)";
-  // Deleting one's own account: the author is the account named in the entry.
-  const own = (entry.metadata as Record<string, unknown> | null)?.target_email;
-  if (entry.action === "account_deleted" && typeof own === "string") return own;
-  return "Compte supprimé depuis";
+  return "Sans auteur enregistré";
 }
 
 const plural = (n: number, one: string, many: string) => `${n} ${n > 1 ? many : one}`;
@@ -101,6 +95,7 @@ export function formatDetails(entry: AuditLogRow): string {
       if (fields) parts.push(`modifié : ${fields}`);
       if (text("status")) parts.push(text("status") === "published" ? "publiée" : "en brouillon");
       if (meta.emptied === true) parts.push("supprimée avec son dernier témoignage");
+      if (meta.by_witness === true) parts.push("retiré par le témoin");
       if (n) {
         parts.push(
           entry.action === "audition_deleted"
