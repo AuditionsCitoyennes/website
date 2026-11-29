@@ -1,16 +1,33 @@
-import type { FastifyInstance } from "fastify";
+import { finished } from "node:stream";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { onlineTestimonySchema } from "@ac/shared";
 import { rateLimitFactor } from "../../config";
 import { adminClient } from "../../lib/supabase";
 import { allowHit, clientKey } from "../../lib/rateLimit";
 import { visitorIp } from "../../lib/visitor";
-import { available, HOUR, submitOnlineTestimony } from "./service";
+import { available, HOUR, RELEASE_EVERY_MS, releaseUnsent, submitOnlineTestimony } from "./service";
 
 // "Témoigner": a visitor — nobody signed in — sends a testimony from the site
 // (the rules are in service.ts). Nothing public changes here, so the public
 // caches are NOT invalidated.
 
+const TOO_MANY = "Trop de tentatives. Réessayez un peu plus tard.";
+const SATURATED = "Le dépôt de témoignages est momentanément saturé. Réessayez plus tard.";
+
+function refused(reply: FastifyReply, message: string, retryAfterSeconds: number | null) {
+  if (retryAfterSeconds !== null) reply.header("Retry-After", String(retryAfterSeconds));
+  return reply.tooManyRequests(message);
+}
+
 export default async function onlineTestimonyRoutes(app: FastifyInstance) {
+  if (available) {
+    // Testimonies whose verification email never left go after 30 minutes,
+    // with their per-address rows, also those of an earlier process.
+    const timer = setInterval(() => void releaseUnsent(adminClient, app.log), RELEASE_EVERY_MS);
+    timer.unref();
+    app.addHook("onClose", async () => clearInterval(timer));
+  }
+
   app.post("/", { bodyLimit: 32 * 1024 }, async (req, reply) => {
     // Refused before anything is parsed or written when the service role or
     // the emails are missing (in development without an email key, the link
@@ -21,48 +38,39 @@ export default async function onlineTestimonyRoutes(app: FastifyInstance) {
       );
     }
 
-    // A few tries an hour per visitor — this form sends emails to whatever
-    // address is typed into it.
-    if (!allowHit(`ip:${clientKey(visitorIp(req))}`, 5 * rateLimitFactor, HOUR)) {
-      return reply.tooManyRequests("Trop de tentatives. Réessayez un peu plus tard.");
-    }
-
     const parsed = onlineTestimonySchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues[0]?.message ?? "Formulaire invalide");
     }
 
-    const result = await submitOnlineTestimony(adminClient, req.log, parsed.data);
+    // A first line in memory, for well-formed forms: a few tries an hour per
+    // visitor (the database counts its own limits, which a restart keeps).
+    const ip = visitorIp(req);
+    if (!allowHit(`ip:${clientKey(ip)}`, 5 * rateLimitFactor, HOUR)) {
+      return reply.tooManyRequests(TOO_MANY);
+    }
+
+    const result = await submitOnlineTestimony(adminClient, req.log, parsed.data, ip);
     switch (result.kind) {
       case "robot":
         return reply.code(201).send({ ok: true });
       case "placeRejected":
         return reply.code(result.status).send({ message: result.message });
+      case "limited":
+        return refused(reply, TOO_MANY, result.retryAfterSeconds);
       case "saturated":
-        return reply.tooManyRequests(
-          "Le dépôt de témoignages est momentanément saturé. Réessayez plus tard.",
-        );
-      case "weeklyQuota":
-        return reply.tooManyRequests(
-          "Un seul témoignage par semaine et par adresse email : cette adresse en a déjà envoyé un ces 7 derniers jours.",
-        );
+        return refused(reply, SATURATED, result.retryAfterSeconds);
       case "notSaved":
         return reply.internalServerError("Votre témoignage n'a pas pu être enregistré.");
-      case "emailRetryable":
-        // When the form may be sent again — the weekly quota does not stand
-        // in the way, see the service.
-        reply.header("Retry-After", String(result.retryAfterSeconds));
-        return reply.serviceUnavailable(
-          "L'email de validation n'a pas pu être envoyé pour le moment : le service d'envoi ne répond pas. Réessayez dans quelques minutes.",
-        );
-      case "emailFailed":
-        return reply.badGateway(
-          result.rolledBack
-            ? "L'email de validation n'a pas pu être envoyé. Vérifiez l'adresse, ou réessayez dans quelques minutes."
-            : "L'email de validation n'a pas pu être envoyé. Contactez-nous si le problème persiste.",
-        );
-      case "ok": {
-        const { townHall, title, devVerificationUrl } = result;
+      case "accepted": {
+        // The same answer for a first testimony and a repeat of the week; the
+        // emails leave once it is sent (or the visitor left).
+        const { townHall, title, devVerificationUrl, followUp } = result;
+        finished(reply.raw, () => {
+          followUp().catch((err: unknown) =>
+            req.log.error({ err }, "online testimony: follow-up failed"),
+          );
+        });
         return reply
           .code(201)
           .send(
