@@ -84,7 +84,8 @@ export const RECIPIENTS = [
 ] as const;
 
 /** How long each kind of data is kept: the periods public.purge_expired()
- *  enforces, the online form's among them. */
+ *  enforces once it runs every day, the online form's among them. A row is
+ *  removed by the first run after its time, up to a day later. */
 export const RETENTION = [
   {
     what: "Témoignage envoyé en ligne et pas encore validé",
@@ -108,7 +109,7 @@ export const RETENTION = [
   },
   {
     what: "Compte de volontaire",
-    how: "Jusqu'à sa suppression, depuis l'espace admin ou sur demande\u00a0; une inscription refusée est supprimée aussitôt, une inscription jamais confirmée au bout de 48 heures",
+    how: "Jusqu'à sa suppression, depuis l'espace admin ou sur demande\u00a0; une inscription refusée est supprimée aussitôt, une inscription jamais confirmée dans les 3 jours",
   },
   {
     what: "Journal d'administration (inscriptions acceptées ou refusées, comptes supprimés, avec l'email) et journal des connexions des volontaires (avec l'adresse IP)",
@@ -120,7 +121,7 @@ export const RETENTION = [
   },
   {
     what: "Empreinte de l'adresse IP (formulaire «\u00a0Témoigner\u00a0»)",
-    how: "24 heures au plus, pour limiter les envois\u00a0; l'adresse elle-même n'est pas gardée",
+    how: "48 heures au plus, pour limiter les envois\u00a0; l'adresse elle-même n'est pas gardée",
   },
   {
     what: "Sauvegardes de la base",
