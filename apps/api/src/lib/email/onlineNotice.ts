@@ -17,7 +17,7 @@ const TITLE = "Un témoignage a déjà été envoyé avec cette adresse";
 
 const PARAGRAPHS = [
   "Un témoignage vient d'être envoyé depuis le formulaire « Témoigner » du site avec cette adresse email. Un autre avait déjà été envoyé avec elle ces 7 derniers jours : nous n'en acceptons qu'un par semaine et par adresse, ce nouveau témoignage n'a donc pas été enregistré.",
-  "Pour remplacer le premier, ouvrez l'email « Validez votre témoignage » que vous avez reçu : son lien permet de le supprimer. Vous pourrez ensuite envoyer à nouveau votre témoignage.",
+  "Pour remplacer le premier, ouvrez l'email « Validez votre témoignage » reçu à son envoi : si son lien vous propose de le supprimer, faites-le, puis envoyez à nouveau votre témoignage. Sinon, vous pourrez en envoyer un nouveau 7 jours après le premier.",
   "Vous n'avez envoyé aucun témoignage ? Quelqu'un a pu saisir votre adresse par erreur. Rien n'est publié sans la validation par le lien de cet email-là, qui permet aussi de supprimer le témoignage.",
 ];
 

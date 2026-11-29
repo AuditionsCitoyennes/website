@@ -139,8 +139,8 @@ async function submit() {
       </p>
       <p class="muted">
         Un seul témoignage par semaine et par adresse : si cette adresse en a déjà envoyé un ces 7
-        derniers jours, celui-ci n'est pas enregistré, et nous vous écrivons une fois pour vous
-        expliquer comment remplacer le premier.
+        derniers jours, celui-ci n'est pas enregistré, et nous vous écrivons une fois pour vous dire
+        quand et comment en envoyer un nouveau.
       </p>
       <p class="muted">
         Rien reçu au bout d'une heure ? Regardez dans vos courriers indésirables, puis envoyez à
