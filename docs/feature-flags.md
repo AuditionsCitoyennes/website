@@ -125,3 +125,15 @@ every name.
 
 Staging passes them from repository variables and secrets of the same names
 prefixed with `STAGING_`.
+
+## Limits the maintainer may change
+
+A value of its own, set like the options above (an empty one keeps the
+default). `RATE_LIMITS=relaxed` multiplies it by 100, like the form's other
+limits.
+
+| Variable | Default | What it counts | Accepted |
+| --- | --- | --- | --- |
+| `FORM_NETWORK_TOWN_HALLS_DAILY` | `10` | The town halls the « Témoigner » form's calls from one network (an IPv6 /48, every visitor in it together) may go to in 24 hours; the next call to another town hall is answered 429. A visitor alone (an IPv4 address, an IPv6 /64) has its own limit of 3, which this one does not change | An integer from 1 to 1000. The database applies it from the migration `20261127110600_online_form_repeat_cost.sql` on; on a database without it, the API files the testimony without this limit and logs a warning |
+
+Staging reads it from the repository variable `STAGING_FORM_NETWORK_TOWN_HALLS_DAILY`.

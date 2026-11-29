@@ -186,6 +186,15 @@ const schema = z
     // (EMAIL_MODE outbox or log): the form would otherwise send up to 30,000
     // real emails a day to typed addresses.
     RATE_LIMITS: z.enum(["normal", "relaxed"]).default("normal"),
+    // The town halls the public form's calls from one network (an IPv6 /48,
+    // its visitors together) may go to in 24 hours: 10. A value the
+    // maintainer may change; RATE_LIMITS=relaxed multiplies it like the
+    // form's other limits. An IPv4 address is a visitor of its own, with no
+    // wider network: its own limit is 3 town halls.
+    FORM_NETWORK_TOWN_HALLS_DAILY: z.preprocess(
+      emptyAsUnset,
+      z.coerce.number().int().min(1).max(1000).default(10),
+    ),
     // "required": an account that holds a role is answered only when its
     // session passed a second factor (aal2), GET /api/me apart; otherwise it
     // is told `mfa_required`. Off until every admin has enrolled one.

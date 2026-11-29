@@ -205,7 +205,7 @@ test("Resend's refusal comes back cut to 300 characters, its status and Retry-Af
   assert.equal(res.headers.get("retry-after"), "7");
   assert.equal((await res.text()).length, 300);
 
-  // A batch's report carries the refusal once per recipient: each one short.
+  // A batch's report carries the refusal once per recipient: its status, none of its text.
   const report = await sendVerificationEmails(
     Array.from({ length: 3 }, (_, i) => ({
       email: `temoin-${i}@exemple.fr`,
@@ -216,7 +216,7 @@ test("Resend's refusal comes back cut to 300 characters, its status and Retry-Af
     "2026-11-22",
   );
   assert.equal(report.failed, 3);
-  assert.ok(report.results.every((r) => (r.error ?? "").length === 300));
+  assert.ok(report.results.every((r) => r.error === "Resend 429"));
   assert.ok(JSON.stringify(report).length < 2000);
 });
 
