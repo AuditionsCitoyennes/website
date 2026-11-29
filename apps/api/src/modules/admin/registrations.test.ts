@@ -243,7 +243,7 @@ test("the decision stands when its email cannot leave: emailSent false", async (
 });
 
 test("the greeting is one line of at most 80 characters", async () => {
-  const person = accounts.add({ username: `Ligne\nSuivante‮ ${"é".repeat(200)}` });
+  const person = accounts.add({ username: `Ligne\nSuivante\u202E ${"é".repeat(200)}` });
   await decide(person.id, { action: "approve" });
   const first = accounts.emails[0].text.split("\n")[0];
   assert.match(first, /^Bonjour Ligne Suivante é+,$/);
