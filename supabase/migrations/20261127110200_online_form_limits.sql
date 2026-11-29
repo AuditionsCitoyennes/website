@@ -11,10 +11,10 @@
 --
 -- online_form_hits: one row per call the form's function accepted, kept 24
 -- hours. visitor_key and network_key are keyed fingerprints of the visitor's
--- address and of its wider network, computed by the API; new_bucket says the
--- call created its town hall's audition of the month, stored that it stored a
--- testimony. Server only: row level security on, nothing for anon or
--- authenticated.
+-- address and of its wider network, computed by the API; bucket names the
+-- town hall and the month the call was for. A row says nothing of whether the
+-- call stored a testimony. Server only: row level security on, nothing for
+-- anon or authenticated.
 --
 -- submit_online_testimony takes seven more arguments, all optional, after the
 -- eighteen it had (dropped and created again: two overloads would make the
@@ -25,16 +25,18 @@
 --   p_visitor_key, p_network_key
 --   p_visitor_hourly_max        calls of this visitor in the last hour;
 --   p_network_hourly_max        calls of this network in the last hour;
---   p_site_daily_max            testimonies stored through the form in 24 hours;
---   p_visitor_bucket_daily_max  town-hall auditions this visitor's calls
---                               created in 24 hours.
--- In this order, before the address is looked at, so that a refusal never
--- depends on it: visitor, network, site, new audition. A refusal is PT429
--- (PostgREST answers 429) with the message visitor_limit, network_limit,
--- site_limit or bucket_limit, and in `detail` when the window frees a place.
--- A refused call writes nothing, so only accepted calls count. One visitor's
--- calls, and one network's, run one at a time: their counts are exact. The
--- site's count is read without a lock.
+--   p_site_daily_max            calls of every visitor in the last 24 hours;
+--   p_visitor_bucket_daily_max  town halls this visitor's calls went to in
+--                               24 hours.
+-- In this order, before the address is looked at: visitor, network, site,
+-- town halls. A refusal is PT429 (PostgREST answers 429) with the message
+-- visitor_limit, network_limit, site_limit or bucket_limit, and in `detail`
+-- when the window frees a place. A refused call writes nothing, so only
+-- accepted calls count. Each limit counts every accepted call, a repeat of
+-- an address's week like a stored testimony, and reads nothing but the hits:
+-- what they answer does not depend on the address typed, nor on which
+-- auditions exist. One visitor's calls, and one network's, run one at a time:
+-- their counts are exact. The site's count is read without a lock.
 --
 -- The weekly rule: an address has a row of the last 7 days whose testimony
 -- still exists, or that is held.
@@ -44,11 +46,21 @@
 -- A call that stores returns testimony_id, audition_id, audition_created as
 -- before, and "duplicate": false.
 --
+-- A town hall's audition of the month is created by its first testimony, and
+-- is public once one of its testimonies is validated: it is stored with the
+-- day (UTC) of its creation in created_at and updated_at, as its testimonies
+-- are, not the instant. Existing online auditions are set to their day; their
+-- number is printed.
+--
 -- In 'raise' mode the caller sends the verification email inside its own
 -- request and removes the testimony itself when the provider refuses it: the
 -- testimony is filed as emailed. In 'report' mode the caller stamps
 -- verification_emailed_at once the provider accepted the email; until then
--- release_unsent_online_testimonies() may remove it (20261127110300).
+-- release_unsent_online_testimonies() may remove it (20261127110300). The
+-- unvalidated testimonies of the form (those that have a per-address row)
+-- this file finds with a link and no such stamp were filed by the function
+-- it replaces, which emailed within the request: they are stamped with their
+-- link's issue time; their number is printed.
 --
 -- The function's own housekeeping counts the 15 days of an unvalidated online
 -- testimony from its link's issue (coalesce(verification_issued_at,
@@ -62,6 +74,7 @@
 --     where verification_status = 'pending';
 --   drop table public.online_form_hits;
 --   alter table public.online_testimony_submissions drop column held, drop column notified_at;
+-- (An online audition keeps the day it was given.)
 
 -- The live site reads the tables this touches: fail fast rather than queue behind it.
 set lock_timeout = '200ms';
@@ -79,10 +92,8 @@ create table public.online_form_hits (
   id          bigint generated always as identity primary key,
   visitor_key text not null check (pg_catalog.length(visitor_key) between 1 and 128),
   network_key text check (pg_catalog.length(network_key) between 1 and 128),
-  -- The call created its town hall's audition of the month.
-  new_bucket  boolean not null default false,
-  -- The call stored a testimony (false: a repeat of an address's week).
-  stored      boolean not null default false,
+  -- The town hall and the month the call was for.
+  bucket      text not null,
   created_at  timestamptz not null default now()
 );
 
@@ -129,6 +140,8 @@ declare
   v_oldest timestamptz;
   v_prior bigint;
   v_notified timestamptz;
+  v_bucket text := coalesce(p_citycode, '') || ' ' || coalesce(p_month::text, '');
+  v_today timestamptz := date_trunc('day', now(), 'UTC');
 begin
   if p_quota_mode is null or p_quota_mode not in ('raise', 'report') then
     raise exception 'p_quota_mode is ''raise'' or ''report''' using errcode = '22023';
@@ -172,22 +185,23 @@ begin
   if p_site_daily_max is not null then
     select count(*), min(created_at) into v_count, v_oldest
     from public.online_form_hits
-    where stored and created_at > now() - interval '24 hours';
+    where created_at > now() - interval '24 hours';
     if v_count >= p_site_daily_max then
       raise exception 'site_limit'
         using errcode = 'PT429', detail = to_char((coalesce(v_oldest, now()) + interval '24 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"');
     end if;
   end if;
-  -- A town hall whose audition of the month does not exist yet: this call
-  -- would create it.
-  if p_visitor_key is not null and p_visitor_bucket_daily_max is not null
-     and not exists (
-       select 1 from public.auditions
-       where audition_en_ligne and citycode = p_citycode and "date" = p_month
-     ) then
-    select count(*), min(created_at) into v_count, v_oldest
-    from public.online_form_hits
-    where visitor_key = p_visitor_key and new_bucket and created_at > now() - interval '24 hours';
+  -- The town halls this visitor's calls went to in the last 24 hours, this
+  -- one aside, whether a call stored a testimony or repeated an address's week.
+  if p_visitor_key is not null and p_visitor_bucket_daily_max is not null then
+    select count(*), min(last_call) into v_count, v_oldest
+    from (
+      select max(created_at) as last_call
+      from public.online_form_hits
+      where visitor_key = p_visitor_key and bucket <> v_bucket
+        and created_at > now() - interval '24 hours'
+      group by bucket
+    ) others;
     if v_count >= p_visitor_bucket_daily_max then
       raise exception 'bucket_limit'
         using errcode = 'PT429', detail = to_char((coalesce(v_oldest, now()) + interval '24 hours') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"');
@@ -216,8 +230,8 @@ begin
       update public.online_testimony_submissions set notified_at = now() where id = v_prior;
     end if;
     if p_visitor_key is not null then
-      insert into public.online_form_hits (visitor_key, network_key, new_bucket, stored)
-      values (p_visitor_key, p_network_key, false, false);
+      insert into public.online_form_hits (visitor_key, network_key, bucket)
+      values (p_visitor_key, p_network_key, v_bucket);
     end if;
     return jsonb_build_object('duplicate', true, 'notify', v_notified is null);
   end if;
@@ -242,11 +256,12 @@ begin
   -- it — locked, so that it cannot be deleted under this testimony. (Deleted
   -- between the two statements: inserted again on the next turn. Never a
   -- testimony without its audition: it would pass for an ordinary one.)
+  -- Stored with the day, not the instant, as its testimonies are.
   loop
     insert into public.auditions
-      (title, "date", location, content, status, audition_en_ligne, citycode, place)
+      (title, "date", location, content, status, audition_en_ligne, citycode, place, created_at, updated_at)
     values
-      (p_title, p_month, p_location, p_audition_content, 'published', true, p_citycode, p_place)
+      (p_title, p_month, p_location, p_audition_content, 'published', true, p_citycode, p_place, v_today, v_today)
     on conflict (citycode, "date") where audition_en_ligne do nothing
     returning id into v_audition;
     if v_audition is not null then
@@ -290,8 +305,8 @@ begin
   values (v_testimony, p_email_hash);
 
   if p_visitor_key is not null then
-    insert into public.online_form_hits (visitor_key, network_key, new_bucket, stored)
-    values (p_visitor_key, p_network_key, v_created, true);
+    insert into public.online_form_hits (visitor_key, network_key, bucket)
+    values (p_visitor_key, p_network_key, v_bucket);
   end if;
 
   -- And the quota forgets an address once its week is over, and a call after
@@ -330,3 +345,34 @@ grant execute on function public.submit_online_testimony(
   text, text[], text, double precision, double precision, text, text,
   text, text, text, integer, integer, integer, integer
 ) to service_role;
+
+do $$
+declare
+  v_auditions bigint;
+  v_stamped bigint;
+begin
+  update public.auditions
+     set created_at = pg_catalog.date_trunc('day', created_at, 'UTC'),
+         updated_at = pg_catalog.date_trunc('day', updated_at, 'UTC')
+   where audition_en_ligne
+     and (created_at <> pg_catalog.date_trunc('day', created_at, 'UTC')
+          or updated_at <> pg_catalog.date_trunc('day', updated_at, 'UTC'));
+  get diagnostics v_auditions = row_count;
+  raise notice 'online auditions whose creation and update times became their day: %', v_auditions;
+
+  update public.testimonies t
+     set verification_emailed_at = coalesce(t.verification_issued_at, t.created_at)
+    from public.auditions a
+   where a.id = t.audition_id
+     and a.audition_en_ligne
+     and t.verification_status = 'pending'
+     and t.verification_token is not null
+     and t.verification_emailed_at is null
+     and coalesce(t.verification_issued_at, t.created_at) is not null
+     and exists (
+       select 1 from public.online_testimony_submissions s where s.testimony_id = t.id
+     );
+  get diagnostics v_stamped = row_count;
+  raise notice 'unvalidated testimonies of the form filed as emailed when their link was issued: %', v_stamped;
+end;
+$$;
