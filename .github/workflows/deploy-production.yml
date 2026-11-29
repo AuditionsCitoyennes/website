@@ -293,6 +293,8 @@ jobs:
           REGISTRY: ${{ steps.registry.outputs.endpoint }}
         run: |
           echo "$SCW_SECRET_KEY" | docker login "${REGISTRY%%/*}" -u nologin --password-stdin
+          # The registry's credentials go with this step.
+          trap 'docker logout "${REGISTRY%%/*}" >/dev/null' EXIT
           docker buildx create --use --name ci >/dev/null
           for attempt in 1 2 3; do
             if docker buildx build target --file target/apps/api/Dockerfile \
@@ -597,6 +599,7 @@ jobs:
       # is replaced (wrangler, run without a terminal). PROD_ATTACH_DOMAINS
       # says which: docs/production.md.
       - name: Deploy
+        id: deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.PROD_CLOUDFLARE_API_TOKEN }}
           PROXY_SECRET: ${{ secrets.PROD_PROXY_SECRET }}
@@ -607,6 +610,7 @@ jobs:
             cd apps/web
             "$wrangler" rollback "$WORKER_VERSION" --env production --yes \
               --message "rollback, run $GITHUB_RUN_ID"
+            echo "version=$WORKER_VERSION" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           secrets="$RUNNER_TEMP/secrets.env"
@@ -615,13 +619,19 @@ jobs:
           flags=()
           for domain in $DOMAINS; do flags+=(--domain "$domain"); done
           cd target/apps/web
+          set -o pipefail
           "$wrangler" deploy --env production --secrets-file "$secrets" \
-            --var "API_ORIGIN:$API_ORIGIN" "${flags[@]}" --message "$SHA"
+            --var "API_ORIGIN:$API_ORIGIN" "${flags[@]}" --message "$SHA" | tee "$RUNNER_TEMP/deploy.log"
+          # The version a rollback to this deploy names.
+          version=$(sed -n 's/^Current Version ID: *\([0-9a-f-]\{36\}\)$/\1/p' "$RUNNER_TEMP/deploy.log" | head -1)
+          [ -n "$version" ] || echo "::warning::no version id in wrangler's output: Cloudflare → auditions-production → Deployments has it"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       # Asked as any visitor: no Access pass, no secret. The site is public.
       - name: Check the site
         env:
           BUILD: ${{ needs.site-build.outputs.outlines }}
+          VERSION: ${{ steps.deploy.outputs.version }}
         run: |
           fail() {
             echo "::error::$*"
@@ -690,7 +700,7 @@ jobs:
             echo "|---|---|"
             echo "| URL | $ORIGIN |"
             echo "| Commit | \`${SHA:-}\` |"
-            echo "| Worker version made current | \`${WORKER_VERSION:-the one deployed}\` |"
+            echo "| Worker version made current (a site rollback's worker_version) | \`${VERSION:-?}\` |"
             echo "| Custom domains | $DOMAINS |"
             echo "| Redirected to it | ${ALIAS:-none before the switch} |"
           } >> "$GITHUB_STEP_SUMMARY"

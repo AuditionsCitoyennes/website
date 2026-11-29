@@ -463,3 +463,16 @@ test("image: a value that is no image tag is refused before any call", async () 
   assert.match(r.stderr, /::error::IMAGE_TAG is not an image tag/);
   assert.deepEqual(seen, []);
 });
+
+test("prune: fewer than five images kept, or a value that is no number, is refused before any call", async () => {
+  standIn(true);
+  for (const keep of ["0", "4", "-1", "x", "1e3", ""]) {
+    const r = await run("prune", { KEEP_TAGS: keep });
+    assert.equal(r.status, 1, keep);
+    assert.match(
+      r.stderr,
+      keep === "" ? /KEEP_TAGS/ : /::error::KEEP_TAGS is the number of images to keep/,
+    );
+    assert.deepEqual(seen, [], keep);
+  }
+});

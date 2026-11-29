@@ -12,7 +12,8 @@
 #   scaleway.sh deploy     the Serverless Containers namespace and the API
 #                          container, set to $IMAGE; waits until $VERSION
 #                          answers on /health, then prints the container's URL
-#   scaleway.sh prune      keeps the $KEEP_TAGS latest image tags, deletes older ones
+#   scaleway.sh prune      keeps the $KEEP_TAGS latest image tags (5 at least),
+#                          deletes older ones
 #
 # Environment: SCW_SECRET_KEY, SCW_PROJECT_ID, SCW_REGION, REGISTRY_NAMESPACE;
 # for image also IMAGE_TAG; for deploy also CONTAINERS_NAMESPACE,
@@ -238,6 +239,11 @@ deploy() {
 
 prune() {
   : "${KEEP_TAGS:?}"
+  # Each kept image is a way back: never fewer than five.
+  if ! [[ "$KEEP_TAGS" =~ ^[0-9]{1,3}$ ]] || [ "$KEEP_TAGS" -lt 5 ]; then
+    echo "::error::KEEP_TAGS is the number of images to keep, 5 at least" >&2
+    return 1
+  fi
   local base="/registry/v1/regions/$SCW_REGION" ns image tags
   ns=$(call GET "$base/namespaces?project_id=$SCW_PROJECT_ID&name=$REGISTRY_NAMESPACE&page_size=100" |
     named namespaces id "$REGISTRY_NAMESPACE")
