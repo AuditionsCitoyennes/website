@@ -22,7 +22,7 @@ gives the URL, the version, and the Supabase Auth email hook's URL.
 |---|---|
 | Where | Scaleway, Paris (`fr-par`), project `auditions-citoyennes-staging`: containers namespace `staging`, container `auditions-api` |
 | Size | 512 MB, one instance, always on (`STAGING_MIN_SCALE`, default 1). At 0 it costs nearly nothing but starts cold, slower than the 5 s Supabase Auth gives its email hook, so a sign-up after a quiet spell fails |
-| Configuration | All of it in the workflow (`ENV_*` public, `SECRET_*` from the repository's secrets), applied at every deploy: change it there, never in the console |
+| Configuration | All of it in the workflow (`ENV_*` public, `SECRET_*` from the secrets of the GitHub environment `staging`), applied at every deploy: change it there, never in the console |
 | Images | Tagged with the commit; the 10 latest are kept |
 | Version | `/health` answers `version` (the commit) and, outside production, `ip`: the address the API sees, which must be the visitor's |
 
@@ -47,11 +47,13 @@ In Supabase, staging project → **Project Settings → API Keys → Secret keys
 reveal and copy the `default` key (`sb_secret_…`).
 
 In a terminal at the repository's root (`gh secret set` asks for the value
-without echoing it):
+without echoing it). The secrets go in the GitHub environment `staging`
+(Settings → Environments → `staging`, no branch restriction: the previews of
+pull requests deploy from it too), never at the repository's level:
 
 ```bash
-gh secret set STAGING_SCW_SECRET_KEY          # 4. the Scaleway secret key
-gh secret set STAGING_SUPABASE_SECRET_KEY     # 5. the Supabase sb_secret_… key
+gh secret set STAGING_SCW_SECRET_KEY --env staging        # 4. the Scaleway secret key
+gh secret set STAGING_SUPABASE_SECRET_KEY --env staging   # 5. the Supabase sb_secret_… key
 gh variable set STAGING_SCW_PROJECT_ID --body <staging project id>
 gh variable set STAGING_SCW_REGISTRY_NAMESPACE --body auditions-citoyennes-staging
 ```
@@ -69,7 +71,7 @@ Hooks → Add hook → Send Email hook**, type *HTTPS*, URL = the one in the run
 summary (`https://…/api/hooks/send-email`), **Generate secret**, copy it, then:
 
 ```bash
-gh secret set STAGING_SEND_EMAIL_HOOK_SECRET  # the v1,whsec_… secret
+gh secret set STAGING_SEND_EMAIL_HOOK_SECRET --env staging  # the v1,whsec_… secret
 ```
 
 Run the workflow again (the API serves the hook once it has the secret), then
@@ -116,9 +118,9 @@ In Cloudflare (dashboard of the account that holds `auditionscitoyennes.com`):
 In a terminal at the repository's root:
 
 ```bash
-gh secret set STAGING_CLOUDFLARE_API_TOKEN    # the token of step 2
+gh secret set STAGING_CLOUDFLARE_API_TOKEN --env staging    # the token of step 2
 gh variable set CLOUDFLARE_ACCOUNT_ID --body <account id>
-openssl rand -base64 48 | gh secret set STAGING_PROXY_SECRET
+openssl rand -base64 48 | gh secret set STAGING_PROXY_SECRET --env staging
 gh variable set MAPBOX_TOKEN --body <the public pk.… token of apps/web/.env>
 gh variable set MAPBOX_STYLE --body <the mapbox:// style URL of apps/web/.env>
 ```
@@ -127,18 +129,29 @@ gh variable set MAPBOX_STYLE --body <the mapbox:// style URL of apps/web/.env>
 read it from GitHub. After setting it, run « Deploy staging API » once, so the
 API knows it too.
 
+Below, `<account>` is the account's own `workers.dev` subdomain (step 1,
+e.g. `auditions-citoyennes`), written out: a `*` in its place would also match
+the Workers of every other Cloudflare account.
+
 The Mapbox token must accept the staging domain: if it is restricted to some
 URLs (Mapbox → Tokens), add `https://staging.auditionscitoyennes.com` and
-`https://*.workers.dev`.
+`https://*.<account>.workers.dev`.
 
 In Supabase, staging project → **Authentication → URL Configuration**:
 
 - *Site URL*: `https://staging.auditionscitoyennes.com`
 - *Redirect URLs*: `https://staging.auditionscitoyennes.com/**` and
-  `https://pr-*-auditions-staging.*.workers.dev/**` (the previews)
+  `https://pr-*-auditions-staging.<account>.workers.dev/**` (the previews)
 
 Without them, the links of the sign-up and password emails lead to
-`localhost`.
+`localhost`. Auth sends a signed-in session to any address this list
+matches: no other entry.
+
+The test accounts (`npm run db:accounts`, see the README) are staging's only
+accounts. Once the daily purge runs on staging (docs/production.md, Turning
+on what ships off), `non-confirme@example.org` goes 48 hours after it was
+created, as every account that holds no role and never confirmed its
+address: run `db:accounts` again before testing that case.
 
 ## The gate
 
@@ -174,7 +187,7 @@ and fails.
 | List `Staging testers` | Reusable components → Lists | type *User email addresses*: the testers, and the owners |
 | Policy `Testers` | Access controls → Policies (reusable) | *Allow*, include *Emails* in list `Staging testers` |
 | Policy `Deployments` | Access controls → Policies (reusable) | *Service Auth*, include *Service Token* `github-deploy` |
-| Service token `github-deploy` | Access controls → Service credentials → Service Tokens | 1 year (renew before October 2027: new token, `gh secret set` both, then revoke the old one) |
+| Service token `github-deploy` | Access controls → Service credentials → Service Tokens | 1 year (renew before October 2027: new token, `gh secret set --env staging` both, then revoke the old one) |
 | Application `Staging` | Access controls → Applications | hostname `staging.auditionscitoyennes.com` (all paths), policies Testers + Deployments, identity provider **One-time PIN** only, instant authentication, session 1 week |
 | The previews | Cloudflare → Workers & Pages → `auditions-staging` → **Access** tab → Worker policies → Manage Worker access | scope **All traffic**, policies Testers + Deployments, session 1 week |
 | Login method | Integrations → Identity providers | **One-time PIN** (added by hand: it was not there). Not the *Cloudflare* provider: that one wants a Cloudflare account |
@@ -197,5 +210,5 @@ private window on the site must ask for an email.
 | `STAGING_PROXY_SECRET` | Vouch for a visitor's address to the API | GitHub secret → the Worker's and the container's secrets |
 | `STAGING_ACCESS_CLIENT_ID` / `_SECRET` | Pass the gate (the deploys' checks only) | Cloudflare Zero Trust + GitHub secrets |
 
-To rotate one: generate a new one, `gh secret set` it, run the workflow, then
+To rotate one: generate a new one, `gh secret set --env staging` it, run the workflow, then
 revoke the old one.
