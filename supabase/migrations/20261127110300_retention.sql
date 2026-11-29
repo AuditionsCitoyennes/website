@@ -11,6 +11,11 @@
 --   quota_rows                  the form's per-address rows, after 8 days;
 --   form_hits                   the form's per-visitor rows, after 24 hours;
 --   audit_entries               journal lines, after 1 year;
+--   auth_audit_entries          lines of the sign-in journal Auth keeps, with
+--                               the address each came from
+--                               (auth.audit_log_entries), after 1 year. -1,
+--                               with a NOTICE, where this database does not
+--                               let the function's owner delete them;
 --   tokens                      the links of testimonies validated more than
 --                               15 days ago (the testimony stays; a validated
 --                               row without a validation time counts as old);
@@ -24,12 +29,14 @@
 -- `select public.purge_expired(false);` once a day.
 --
 -- release_unsent_online_testimonies(p_min_age default '30 minutes') returns
--- how many it removed: the testimonies of online auditions still pending,
--- whose email was never accepted by the provider (verification_emailed_at is
--- null) and whose link was issued more than p_min_age ago, with their
--- per-address row, so the address can send again. Never younger than 5
--- minutes, whatever is asked: an email on its way is not taken for a lost one.
--- The API calls it too, on a timer.
+-- how many it removed: the testimonies the form filed (those that have a
+-- per-address row) in online auditions, still pending, whose email was never
+-- accepted by the provider (verification_emailed_at is null) and whose link
+-- was issued more than p_min_age ago, with their per-address row, so the
+-- address can send again. Never younger than 5 minutes, whatever is asked: an
+-- email on its way is not taken for a lost one. A testimony an account typed
+-- into an online audition has no per-address row and stays. The API calls it
+-- too, on a timer.
 --
 -- Both are the service role's alone, run with their owner's rights (they
 -- delete in tables no API role writes) and set an empty search_path.
@@ -62,6 +69,9 @@ begin
        and t.verification_status = 'pending'
        and t.verification_emailed_at is null
        and coalesce(t.verification_issued_at, t.created_at) < pg_catalog.now() - v_age
+       and exists (
+         select 1 from public.online_testimony_submissions s where s.testimony_id = t.id
+       )
        for update of t skip locked
   ), freed as (
     delete from public.online_testimony_submissions s
@@ -94,6 +104,7 @@ declare
   v_quota bigint;
   v_hits bigint;
   v_audit bigint;
+  v_auth_audit bigint;
   v_tokens bigint;
   v_accounts bigint;
 begin
@@ -121,6 +132,15 @@ begin
     delete from public.audit_log
      where created_at < pg_catalog.now() - interval '1 year';
     get diagnostics v_audit = row_count;
+
+    begin
+      delete from auth.audit_log_entries
+       where created_at < pg_catalog.now() - interval '1 year';
+      get diagnostics v_auth_audit = row_count;
+    exception when insufficient_privilege or undefined_table then
+      v_auth_audit := -1;
+      raise notice 'sign-in journal not purged: this database does not let the function''s owner delete from auth.audit_log_entries';
+    end;
 
     update public.testimonies
        set verification_token = null
@@ -154,6 +174,7 @@ begin
     'quota_rows', v_quota,
     'form_hits', v_hits,
     'audit_entries', v_audit,
+    'auth_audit_entries', v_auth_audit,
     'tokens', v_tokens,
     'accounts', v_accounts
   );
