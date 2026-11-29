@@ -10,7 +10,7 @@
 -- cutover` applies both files and checks that the grants and policies come
 -- back exactly as they were.
 
-set lock_timeout = '200ms';
+set local lock_timeout = '200ms';
 
 do $$
 begin

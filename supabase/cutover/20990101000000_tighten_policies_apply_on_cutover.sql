@@ -61,7 +61,7 @@
 -- same way. It gives back exactly what the migrations give.
 
 -- The tables are in use: fail fast rather than queue behind the site.
-set lock_timeout = '200ms';
+set local lock_timeout = '200ms';
 
 do $$
 begin

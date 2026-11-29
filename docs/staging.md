@@ -153,6 +153,13 @@ on what ships off), `non-confirme@example.org` goes 48 hours after it was
 created, as every account that holds no role and never confirmed its
 address: run `db:accounts` again before testing that case.
 
+From the rehearsal on, staging's database holds the cutover SQL
+(docs/production.md, The rehearsal, step 5): the public key and signed-in
+tokens reach none of its data. A rebuild of that database from the
+migrations, or a migration that gives anything to `anon` or `authenticated`,
+brings that access back without a sign: apply the file again afterwards, and
+check with that step's two `curl`s. A reload of the seed leaves it as it is.
+
 ## The gate
 
 Staging is closed to everyone but its testers, by Cloudflare Access (Zero

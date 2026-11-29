@@ -340,7 +340,7 @@ the second factor required for admins and Auth's captcha
 | Redirect URLs | The public origin's three pages only: the previous site's, the rehearsal host's, `localhost` and any preview entry removed | |
 | Minimum password length | 12 | The new site asks 12 for a new password; the previous site's forms ask 8 and would fail on a longer rule |
 | Secure password change | On | |
-| Captcha | On, Cloudflare Turnstile, with the widget's secret | The previous site's forms send no captcha token; the new site's do once its build has the site key |
+| Captcha | On, Cloudflare Turnstile, with the widget's secret, only if the deployed site's build already has `PROD_VITE_TURNSTILE_SITE_KEY` ([Turning on what ships off](#turning-on-what-ships-off)); otherwise off, and on later in that order | The previous site's forms send no captcha token; the new site's send one only once its build has the site key: before that, Auth would refuse every sign-in, sign-up and password reset |
 | Send Email hook | HTTPS, `<PROD_API_ORIGIN>/api/hooks/send-email`, a newly generated secret | The previous site's emails until then |
 | Rate limit for emails | Set on purpose, under what the Resend plan sends in an hour | |
 
@@ -413,13 +413,34 @@ production's token.
    Each answers `"code":"42501"` and « permission denied ». Before the file,
    the first answers a row.
 
+   It stays applied there: after a rebuild of staging's database from the
+   migrations, or a migration that gives anything to `anon` or
+   `authenticated`, apply it again (docs/staging.md).
+
+6. The cutover SQL, tried on the live project, nothing applied. Supabase,
+   **live** project → **SQL Editor** → a new query: the whole of the cutover
+   file, then this last line, Run:
+
+   ```sql
+   do $$ begin raise exception 'dry run: every check passed, nothing applied'; end $$;
+   ```
+
+   The editor runs it all as one transaction, and that line ends it with an
+   error: nothing stays applied, whatever the answer. That message is the one
+   expected. A lock not obtained within 200 ms: run it again. Any other
+   message comes from the file and names what differs on the live database (a
+   policy, a grant or a function the migrations do not make): it would stop
+   switch day's step 9 the same way, so it is settled now. The file holds its
+   locks on the four tables for milliseconds, and waits 200 ms at most for
+   them: the previous site does not notice.
+
 A failure here costs nothing: the public names still point at the previous
 site.
 
 ## Switch day
 
 In this order. Each step says how to check it and how to undo it. The whole
-day can be undone: after step 9, its undo file comes first.
+day can be undone: step 9's undo says in which order.
 
 **0. A few days before.** Tell the admins and volunteers: the new admin, a
 possible new sign-in, the date. Set the redirect rule
@@ -512,8 +533,9 @@ API, which uses the service role), the previous site's pages stop.
 - *Before*: step 6 is done (the public names no longer reach the previous
   site; what still reaches it, its own `*.vercel.app` address or an open tab,
   stops reading here), the API's `/health` asked with the proxy's secret says
-  `serviceRole: true` (the deploy checks it), and staging took the file at the
-  rehearsal.
+  `serviceRole: true` (the deploy checks it), staging took the file at the
+  rehearsal, and the live project's try (The rehearsal, step 6) answered its
+  expected message after the last migration applied there.
 - *Apply*: Supabase, **live** project → **SQL Editor** → a new query: the
   whole of `supabase/cutover/20990101000000_tighten_policies_apply_on_cutover.sql`,
   Run. One transaction: an error leaves nothing applied (a lock not obtained
@@ -531,7 +553,8 @@ API, which uses the service role), the previous site's pages stop.
 - *Undo*: the same way, with
   `supabase/cutover/20990101000000_tighten_policies_apply_on_cutover_undo.sql`:
   the previous site's access comes back as before. To bring the previous
-  site back after this step, this undo comes before step 5's.
+  site back after this step: step 10's undo if it is done, then this one,
+  then step 7's, step 6's and step 5's, in that order.
 
 **10. The previous site's functions.** Supabase, live project → **Edge
 Functions**: delete `handle-registration`, `send-verification-email` and
@@ -560,6 +583,11 @@ has run for a calm period without needing one.
    `supabase migration repair --status applied <that version>` on staging and
    on the live project, so that their histories are the repository's again.
    Until then, a new migration grants nothing to `anon` or `authenticated`.
+   Before and after it, a migration that creates a function revokes EXECUTE
+   on it from `public`, `anon` and `authenticated`, by name: Postgres gives a
+   new function to everyone, and no default privilege of the schema takes
+   that back (`npm run db:check -- grants` fails on a function it does not
+   list).
 2. **Delete the Vercel project** of the previous site.
 3. **The signing keys.** Supabase → Project Settings → **JWT Keys**: make the
    asymmetric key the current one; wait an hour (the JWT expiry), so that the
