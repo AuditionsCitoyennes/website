@@ -83,7 +83,7 @@ function managedOf(t: StoredTestimony): ManagedTestimony {
     created_by: t.created_by,
     created_at: t.created_at,
     email_unsent:
-      t.verification_status === "pending" && t.email !== null && t.verification_emailed_at === null,
+      t.verification_status === "pending" && t.email !== null && !t.verification_emailed_at,
   };
 }
 
@@ -774,8 +774,7 @@ export async function resendVerification(
   const { data: audition } = t.audition_id
     ? await client.from("auditions").select("location, date").eq("id", t.audition_id).maybeSingle()
     : { data: null };
-  const rotate =
-    t.verification_emailed_at === null || expired(t.verification_issued_at, t.created_at);
+  const rotate = !t.verification_emailed_at || expired(t.verification_issued_at, t.created_at);
   const outcome = await sendLink(client, log, t, audition, rotate);
   if (outcome.sent) return { kind: "ok" };
   return outcome.reason === "recent"
