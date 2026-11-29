@@ -57,7 +57,7 @@ const legal = [
           </button>
           <template v-if="auth.user">
             <button
-              v-if="auth.isAdmin"
+              v-if="auth.isAdmin || auth.isSuperAdmin"
               type="button"
               class="nav-link-mobile nav-link-mobile-btn"
               @click="emit('newAudition')"

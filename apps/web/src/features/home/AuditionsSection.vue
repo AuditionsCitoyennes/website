@@ -36,7 +36,7 @@ const auth = useAuthStore();
           <span class="cta-btn cta-btn--primary">&nbsp;</span>
         </div>
         <div v-else class="join-actions">
-          <template v-if="auth.isAdmin">
+          <template v-if="auth.isAdmin || auth.isSuperAdmin">
             <RouterLink to="/admin" class="cta-btn cta-btn--primary">
               Mon espace volontaire
             </RouterLink>

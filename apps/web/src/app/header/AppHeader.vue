@@ -141,10 +141,10 @@ const joinTo = { path: ROUTE.auth.path, query: { tab: "inscription" } };
                  is kept, unseen: the bar does not shift under the pointer when
                  the answer comes. -->
             <button
-              v-if="auth.isAdmin || auth.loading"
+              v-if="auth.isAdmin || auth.isSuperAdmin || auth.loading"
               type="button"
               class="btn btn-outline new-audition"
-              :class="{ 'new-audition--pending': !auth.isAdmin }"
+              :class="{ 'new-audition--pending': !auth.isAdmin && !auth.isSuperAdmin }"
               aria-label="Nouvelle audition"
               title="Nouvelle audition"
               @click="newAudition"

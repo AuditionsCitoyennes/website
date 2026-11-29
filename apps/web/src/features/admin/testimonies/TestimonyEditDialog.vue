@@ -72,7 +72,7 @@ async function handleSave() {
         : result.reverificationSent
           ? "Témoignage mis à jour et email de vérification envoyé"
           : result.testimony.email_unsent
-            ? "Témoignage mis à jour, mais l'email de vérification n'a pas pu partir : renvoyez-le depuis la liste"
+            ? "Témoignage mis à jour, mais l'email de vérification n'a pas pu partir : renvoyez-le depuis la liste dans une minute"
             : "Témoignage mis à jour : le lien déjà envoyé à son auteur reste valable",
     });
     emit("updated");
