@@ -444,8 +444,9 @@ const report = (
 });
 
 /** The online form's function: the calls of each API build, the weekly rule in
- *  both modes, each limit, the day of a town hall's audition, and its
- *  housekeeping. */
+ *  both modes, each limit (the town halls of a visitor and of its network
+ *  among them), a repeat that goes through a stored call's writes and leaves
+ *  none, the day of a town hall's audition, and its housekeeping. */
 function checkOnlineForm(): string[] {
   const place = {
     p_place_unit: "'fr:com:69387'",
@@ -535,6 +536,38 @@ ${tells("town hall 1 of visitor-4 again, limit 1", stored(submitForm({ email: "f
 ${tells("town hall 1 of visitor-4, an address of the week, limit 1", stored(submitForm({ email: "form-g", citycode: "db-check-f3", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 1 }) })))}
 ${tells("town hall 2 of visitor-4, limit 2", stored(submitForm({ email: "form-i", citycode: "db-check-f4", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 2 }) })))}
 ${tells("town hall 3 of visitor-4, an address of the week, limit 2", stored(submitForm({ email: "form-i", citycode: "db-check-f1", more: report("visitor-4", null, { p_visitor_bucket_daily_max: 2 }) })))}
+${tells("network town hall 1, visitor-7, limit 1", stored(submitForm({ email: "form-n1", citycode: "db-check-f5", more: report("visitor-7", "network-3", { p_network_bucket_daily_max: 1 }) })))}
+${tells("network town hall 2, visitor-8 of the same network, limit 1", stored(submitForm({ email: "form-n2", citycode: "db-check-f6", more: report("visitor-8", "network-3", { p_network_bucket_daily_max: 1 }) })))}
+${tells("network town hall 1, visitor-8 of the same network, limit 1", stored(submitForm({ email: "form-n2", citycode: "db-check-f5", more: report("visitor-8", "network-3", { p_network_bucket_daily_max: 1 }) })))}
+${tells("network town hall 2, visitor-8 from another network, limit 1", stored(submitForm({ email: "form-n3", citycode: "db-check-f6", more: report("visitor-8", "network-4", { p_network_bucket_daily_max: 1 }) })))}
+${tells("network town hall 2, visitor-9 of the same network, no network limit", stored(submitForm({ email: "form-n4", citycode: "db-check-f6", more: report("visitor-9", "network-3", { p_visitor_bucket_daily_max: 1 }) })))}
+${tells("network town hall 3, an address of the week, limit 2", stored(submitForm({ email: "form-n1", citycode: "db-check-f7", more: report("visitor-10", "network-3", { p_network_bucket_daily_max: 2 }) })))}
+reset role;
+do $seq$ begin
+  perform pg_catalog.set_config('db_check.submissions', coalesce(pg_catalog.pg_sequence_last_value('public.online_testimony_submissions_id_seq'), 0)::text, true);
+  perform pg_catalog.set_config('db_check.hits', coalesce(pg_catalog.pg_sequence_last_value('public.online_form_hits_id_seq'), 0)::text, true);
+end $seq$;
+${as("service_role")}
+${tells("network town hall 3, an address of the week, limit 3", submitForm({ email: "form-n1", citycode: "db-check-f7", more: report("visitor-10", "network-3", { p_network_bucket_daily_max: 3 }) }))}
+reset role;
+${says(
+  "that repeat went through a stored call's writes, undone: per-address rows, hits",
+  `(pg_catalog.pg_sequence_last_value('public.online_testimony_submissions_id_seq') - pg_catalog.current_setting('db_check.submissions')::bigint)
+     || ', ' || (pg_catalog.pg_sequence_last_value('public.online_form_hits_id_seq') - pg_catalog.current_setting('db_check.hits')::bigint)`,
+)}
+${says(
+  "what that repeat left: auditions of its town hall, testimonies and per-address rows of its address, its hits",
+  `(select (select count(*) from public.auditions where citycode = 'db-check-f7')
+        || ', ' || (select count(*) from public.online_testimony_submissions where email_hash = 'form-n1')
+        || ', ' || ${hits("visitor_key = 'visitor-10'")})`,
+)}
+${says(
+  "network-3's hits, by town hall",
+  `(select pg_catalog.string_agg(pg_catalog.split_part(bucket, ' ', 1) || ' x' || n, ', ' order by bucket)
+      from (select bucket, count(*) as n from public.online_form_hits where network_key = 'network-3' group by bucket) b)`,
+)}
+${as("service_role")}
+${tells("a network limit without a network key", stored(submitForm({ email: "form-n5", citycode: "db-check-f8", more: report("visitor-11", null, { p_network_bucket_daily_max: 1 }) })))}
 ${tells("a mode that does not exist", stored(submitForm({ email: "form-j", citycode: "db-check-f1", more: { p_quota_mode: "'silent'" } })))}
 ${tells("an empty visitor key", stored(submitForm({ email: "form-j", citycode: "db-check-f1", more: report("") })))}
 reset role;
@@ -620,6 +653,18 @@ ${says("hits of more than a day", hits(`created_at < ${ago("24 hours")}`))}`);
     "town hall 1 of visitor-4, an address of the week, limit 1": "true",
     "town hall 2 of visitor-4, limit 2": "false",
     "town hall 3 of visitor-4, an address of the week, limit 2": "refused PT429 bucket_limit",
+    "network town hall 1, visitor-7, limit 1": "false",
+    "network town hall 2, visitor-8 of the same network, limit 1": "refused PT429 bucket_limit",
+    "network town hall 1, visitor-8 of the same network, limit 1": "false",
+    "network town hall 2, visitor-8 from another network, limit 1": "false",
+    "network town hall 2, visitor-9 of the same network, no network limit": "false",
+    "network town hall 3, an address of the week, limit 2": "refused PT429 bucket_limit",
+    "network town hall 3, an address of the week, limit 3": '{"notify": true, "duplicate": true}',
+    "that repeat went through a stored call's writes, undone: per-address rows, hits": "1, 2",
+    "what that repeat left: auditions of its town hall, testimonies and per-address rows of its address, its hits":
+      "0, 1, 1",
+    "network-3's hits, by town hall": "db-check-f5 x2, db-check-f6 x1, db-check-f7 x1",
+    "a network limit without a network key": "false",
     "a mode that does not exist": "refused 22023 p_quota_mode is 'raise' or 'report'",
     "an empty visitor key": "refused 22023 a visitor or network key holds 1 to 128 characters",
     "a refused call leaves no hit: visitor-1's": "5",
@@ -643,8 +688,8 @@ ${says("hits of more than a day", hits(`created_at < ${ago("24 hours")}`))}`);
  *  that already sent a testimony this week for the first visitor (nothing is
  *  stored), a free one for the second (a testimony is stored, in a town hall
  *  that had no audition). Call by call, each is accepted or refused like the
- *  other's: under the API's limits, and under a site limit that the visitor
- *  reaches alone. */
+ *  other's: under the API's limits, under a site limit that the visitor
+ *  reaches alone, and under a limit on the town halls of its network. */
 function checkFormAnswersAlike(): string[] {
   const limitSets: Record<string, Record<string, number>> = {
     api: {
@@ -654,6 +699,7 @@ function checkFormAnswersAlike(): string[] {
       p_visitor_bucket_daily_max: 3,
     },
     site: { p_site_daily_max: 4, p_visitor_bucket_daily_max: 3 },
+    network: { p_network_bucket_daily_max: 3 },
   };
   const steps = [
     "a first town hall",
@@ -702,7 +748,7 @@ ${says(
 
   const errors = compare(seen, {
     "the address of the week is stored first": "false",
-    "testimonies the third calls stored: used, free": "0, 2",
+    "testimonies the third calls stored: used, free": "0, 3",
     "api used: a third, the address that differs": "accepted",
     "api used: a fourth town hall": "refused PT429 bucket_limit",
     "api used: a sixth call": "refused PT429 visitor_limit",
@@ -710,6 +756,8 @@ ${says(
     "site used: a fourth town hall": "refused PT429 bucket_limit",
     "site used: the third again": "accepted",
     "site used: the first again": "refused PT429 site_limit",
+    "network used: a third, the address that differs": "accepted",
+    "network used: a fourth town hall": "refused PT429 bucket_limit",
   });
   for (const set of Object.keys(limitSets)) {
     for (const step of steps) {
