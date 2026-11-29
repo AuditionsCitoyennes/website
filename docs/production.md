@@ -24,7 +24,7 @@ runs by hand only (Actions → **Deploy production** → Run workflow, branch
 | Input | Default | What it does |
 |---|---|---|
 | `target` | `both` | `api`, `site` or `both` (the API first, then the site) |
-| `commit` | empty | A commit of `dev`'s history (7 to 40 hex characters). Empty: the commit staging runs |
+| `commit` | empty | A commit of `dev`'s history (7 to 40 hex characters), from the one that brought this workflow on. Empty: the commit staging runs |
 | `api_image` | empty | API rollback: the commit SHA an image of production's registry is tagged with. No build |
 | `worker_version` | empty | Site rollback: a version id of the production Worker, made current again. No build |
 
@@ -33,7 +33,13 @@ on `/health` and the commit of its site's last successful deploy from `dev`.
 With `target: both`, the later of the two, and only if the other part did not
 change in between (otherwise staging never ran that combination: the run says
 so and stops, and you either let staging catch up or give the commit).
-Whatever is given, the commit must be in `dev`'s history.
+Whatever is given, the commit must be in `dev`'s history and hold the commit
+that brought this workflow: production takes nothing older. For the site, its
+`apps/web/wrangler.jsonc` must hold the production Worker's settings
+(`env.production`: the name `auditions-production`, `routes: []`, no
+`workers.dev` or preview address), since `wrangler deploy --env production`
+with a file that has none deploys the top level's, staging's host included.
+`plan` checks both before anything waits for an approval.
 
 **Jobs.**
 
@@ -50,15 +56,16 @@ Whatever is given, the commit must be in `dev`'s history.
    with `VITE_APP_ENV=production` (no testing tools, no Analyses, no
    noindex), then `scripts/deploy/productionBundle.ts` reads the build and
    fails the run if it holds any testing tool, staging's or a preview's
-   address, an API container's or a local address, a site-wide noindex, or
-   lacks the Supabase and Mapbox settings. The outline build is added after.
+   address, an API container's or a local address, a secret key, a site-wide
+   noindex, or lacks the Supabase and Mapbox settings. The outline build is
+   added after.
 4. `site`, environment `production`: `wrangler deploy --env production`
    (Worker `auditions-production`, `apps/web/wrangler.jsonc`), then checks the
    site **as any visitor, without any Access pass**: the pages answer 200 with
    the app, no `X-Robots-Tag` on them, `/api/health` and a database read
    through the Worker, the API's `WEB_ORIGIN` equal to this site's origin,
    no `/api/outbox`, and after the switch the other name redirecting with its
-   path.
+   path. Its summary gives the Worker version it made current.
 
 With `target: both` you approve twice: the API job, then the site job once
 the API is up. The site job does not run if the API job failed.
@@ -75,8 +82,8 @@ Three repository variables say where the site answers.
 | Variable | Value | |
 |---|---|---|
 | `PROD_SITE_HOST` | `www.auditionscitoyennes.com` (recommended) | The public host: the bare domain or its `www` name, nothing else |
-| `PROD_REHEARSAL_HOST` | e.g. `next.auditionscitoyennes.com` | A host of the same zone with no DNS record yet, for the rehearsal |
-| `PROD_ATTACH_DOMAINS` | empty until switch day, then `true` | **The switch** |
+| `PROD_REHEARSAL_HOST` | e.g. `next.auditionscitoyennes.com` | A host of the same zone that serves nothing yet, for the rehearsal |
+| `PROD_ATTACH_DOMAINS` | not set until switch day, then `true` | **The switch** |
 
 `www` as the public host, with the bare domain redirecting to it (path and
 query kept): it is the address the previous site uses today (its bare domain
@@ -85,7 +92,7 @@ in search results, and a browser keeps a site's sign-in per address, so admins
 stay on the address they know. Choosing the bare domain instead is the same
 variable with the other value; the workflow then redirects `www`.
 
-`PROD_ATTACH_DOMAINS` empty: the Worker takes the rehearsal host only, and the
+`PROD_ATTACH_DOMAINS` not set: the Worker takes the rehearsal host only, and the
 API's `WEB_ORIGIN` and `PUBLIC_APP_URL` (the links in emails) are the
 rehearsal host's. `true`: the Worker takes the public host and its other name,
 the rehearsal host is detached, and the API is set to the public host. Any
@@ -162,11 +169,28 @@ the plan's daily sending limit is above what the site may send on a busy day.
 - Account resources: this account only; an expiry (a year)
 
 Cloudflare cannot narrow a token to one Worker: this token can change any
-Worker of the account, staging's included, as staging's token can change this
-one. What keeps them apart is where they live: each in its own GitHub
-environment, production's behind a reviewer, staging's never given to a pull
-request from a fork. Only a separate account would be a wall, and the zone
-can live in one account only.
+Worker of the account, staging's included, and staging's token
+(`STAGING_CLOUDFLARE_API_TOKEN`) can change the production Worker. Production's
+token is behind the environment's reviewer; staging's is not: the environment
+`staging` gives it to the preview deploy of every pull request opened from a
+branch of this repository (never from a fork), and such a run follows the
+workflow file of the pull request's own branch. So whoever can push a branch
+here can change the production Worker without the production review.
+
+**Decide this before the rehearsal**, one of:
+
+- *Staging in a Cloudflare account of its own*: a second account with a zone
+  of its own (a staging domain apart; a name under `auditionscitoyennes.com`
+  stays in this zone's account), holding the staging Worker, its previews and
+  its Access gate, and a new `STAGING_CLOUDFLARE_API_TOKEN` for that account.
+  This account then has production's token only.
+- *Previews deployed by dev's own workflow file only* (a change to
+  `.github/workflows/deploy-staging-web.yml`, in a pull request of its own),
+  with the environment `staging` limited to `dev`.
+- *Accepted as it is*, as long as the only ones who can push to this
+  repository are the ones who approve production deploys. Check it again
+  whenever anyone gains write access: a collaborator, a bot, an app, or an
+  automated session working with someone's access.
 
 In the dashboard, once: **Always Use HTTPS** on, and no script injection on
 the zone (Rocket Loader, automatic Web Analytics off). The redirect rule of
@@ -210,7 +234,8 @@ is public anyway.
 
 | Variable | Needed | What |
 |---|---|---|
-| `PROD_SITE_HOST`, `PROD_REHEARSAL_HOST`, `PROD_ATTACH_DOMAINS` | yes | [Hosts and the switch](#hosts-and-the-switch) |
+| `PROD_SITE_HOST`, `PROD_REHEARSAL_HOST` | yes | [Hosts and the switch](#hosts-and-the-switch) |
+| `PROD_ATTACH_DOMAINS` | switch day | Not set until then: [Hosts and the switch](#hosts-and-the-switch) |
 | `PROD_SCW_PROJECT_ID` | yes | Scaleway → `auditions-citoyennes-prod` → Project settings |
 | `PROD_SCW_REGISTRY_NAMESPACE` | yes | e.g. `auditions-citoyennes-prod` (unique across Scaleway) |
 | `PROD_SUPABASE_PUBLISHABLE_KEY` | yes | The live project's publishable key |
@@ -229,8 +254,10 @@ the container from the workflow). `EMAIL_MODE` is not set: production sends
 for real.
 
 To rotate a key: create the new one, `gh secret set` it, run the workflow for
-the part that uses it (the proxy secret: `target: both`), then revoke the old
-one.
+the part that uses it, then revoke the old one. The proxy secret: `target:
+both`, and approve the site job as soon as it asks: from the API's deploy
+until the Worker's, the Worker still sends the old secret and `/api` answers
+403.
 
 ## The GitHub environment
 
@@ -249,31 +276,41 @@ Settings → **Environments → New environment** `production`:
 
 Before switch day, production runs in full on the rehearsal host, against the
 live database, with real emails. Everything done there is real: one test
-testimony with your own address, deleted afterwards. The host is public (the
-deploy checks that no gate stands in front of production) and unlisted; it is
-removed after the switch.
+testimony with your own address, deleted afterwards. The host is public and
+unlisted: the deploy checks production as any visitor, so no gate can stand in
+front of it, the rehearsal's included, and the production build has no
+`noindex`, so a search engine that finds a link may list it. It shows what the
+previous site already shows publicly. It is removed after the switch.
 
-Before: the database migrations meant for the live project are on it, staging
-was walked on the commit, every `PROD_*` name above is set with
-`PROD_ATTACH_DOMAINS` empty, and in Supabase → **Authentication → URL
-Configuration → Redirect URLs** the rehearsal host's three pages are added,
-exact: `https://<rehearsal host>/admin`, `/auth` and `/reset-password`. Read
-and note the current values first.
+Before: the Cloudflare decision of [Accounts and keys](#cloudflare) is made,
+the database migrations meant for the live project are on it, staging was
+walked on the commit, every `PROD_*` name above is set but
+`PROD_ATTACH_DOMAINS`, and in Supabase → **Authentication → URL Configuration
+→ Redirect URLs** the rehearsal host's three pages are added, exact:
+`https://<rehearsal host>/admin`, `/auth` and `/reset-password`. Read and note
+the current values first. In Cloudflare → DNS, give the rehearsal host a
+placeholder record of the public names' kind: a `CNAME` to the same target as
+`www`, DNS only (grey cloud). The first site deploy must replace it, as the
+switch replaces the public names' records: the rehearsal proves that with
+production's token.
 
 1. Run the workflow, `target: api`. Approve. The summary gives the URL:
    `gh variable set PROD_API_ORIGIN --body <url>`.
-2. Run it, `target: site`. Approve. Cloudflare creates the rehearsal host's
-   record and certificate; the check waits for it.
+2. Run it, `target: site`. Approve. Cloudflare replaces the placeholder with
+   the Worker's record and makes its certificate; the check waits for it.
+   Then in Cloudflare → DNS the placeholder is gone, and the host answers from
+   the Worker.
 3. Walk it, in a private window: the home page, the map down to a place, an
    audition, the « Témoigner » form with your own address (the email arrives,
    its link opens the rehearsal host and validates), sign-in by password and
    by Google, a password reset, the admin screens, and a `/verifier/…` link of
    an email the previous site sent (it must open and act on the same row).
    Then delete the test testimony.
-4. The way back, rehearsed: deploy once more (any commit), then
+4. The way back, rehearsed: deploy a later commit of `dev`, then
    `target: api` with `api_image` = the first deploy's commit, and
-   `target: site` with `worker_version` = the first deploy's version (see
-   [Rollback](#rollback)). Both green, then deploy forward again.
+   `target: site` with `worker_version` = the first deploy's version (its
+   summary gives it; see [Rollback](#rollback)). Both green, then deploy
+   forward again.
 
 A failure here costs nothing: the public names still point at the previous
 site.
@@ -302,22 +339,29 @@ migration pull request says how it was checked and how it is undone).
 
 **4. Note the DNS records.** Cloudflare → DNS → Records: write down the
 `A` records of `auditionscitoyennes.com` and the `CNAME` of `www` (the
-previous site's), with their values. They are the way back.
+previous site's), each with its value, its proxy status (grey or orange cloud)
+and its TTL. They are the way back.
 
 **5. The switch.**
 `gh variable set PROD_ATTACH_DOMAINS --body true`, then run the workflow,
-`target: both`, and approve both jobs. The site job takes the public names
-from the previous site's records and checks the result.
+`target: both`, `commit` = the commit the rehearsal ran (not the default:
+staging may have moved since), and approve both jobs. The site job takes the
+public names from the previous site's records and checks the result.
 
 - *Check*: the run is green (the pages without any pass, the API through the
   Worker with the public origin, the bare domain redirecting with its path).
   From your machine, `curl -sI https://www.auditionscitoyennes.com/` says
   `server: cloudflare`. In Cloudflare → DNS, the `MX`, the `TXT` records
   (SPF, `_dmarc`), `resend._domainkey` and the `send` records are untouched.
-- *Undo*: `gh variable set PROD_ATTACH_DOMAINS --body ""`, run `target: both`
-  (the Worker gives the public names back and returns to the rehearsal host),
-  then recreate the records of step 4, DNS only (grey cloud). The records'
-  TTL is 300 s.
+- *Undo, first* (minutes): Cloudflare → Workers & Pages →
+  `auditions-production` → **Settings → Domains & Routes**: remove the two
+  public names, then recreate the records of step 4 exactly as noted (value,
+  proxy status, TTL). Then `gh variable delete PROD_ATTACH_DOMAINS` and run
+  `target: both` with the same `commit`: the Worker returns to the rehearsal
+  host and the API's `WEB_ORIGIN` and email links to it.
+- *If the run stops at the site job's Deploy step*, the public names never
+  moved, but the API already serves the public origin: `gh variable delete
+  PROD_ATTACH_DOMAINS`, then `target: api` with the same `commit`.
 
 Both sites use the same database, so nothing written on either side during
 the switch is lost or needs merging.
@@ -334,10 +378,9 @@ until the cutover SQL.
 - *Undo*: add the domains back (with step 5's undo).
 
 **7. Supabase Auth.** Authentication → **URL Configuration**: *Site URL* =
-`https://www.auditionscitoyennes.com`; *Redirect URLs* = the public origin's
-three pages only (the rehearsal host's, `localhost` and old preview entries
-removed). Then **Auth Hooks → Send Email hook**, type HTTPS, URL =
-`<PROD_API_ORIGIN>/api/hooks/send-email`, **Generate secret**:
+`https://www.auditionscitoyennes.com`; *Redirect URLs* = exactly the public
+origin's three pages, nothing else. Then **Auth Hooks → Send Email hook**,
+type HTTPS, URL = `<PROD_API_ORIGIN>/api/hooks/send-email`, **Generate secret**:
 `gh secret set PROD_SEND_EMAIL_HOOK_SECRET --env production`, run
 `target: api`, and only then enable the hook. The other Auth settings meant for
 this day (password length 12, secure password change, the captcha once the
@@ -375,10 +418,13 @@ without a build, and runs the same checks. The registry keeps the latest
 to an image that works on the database as it is now, usually the deploy just
 before.
 
-**Site.** Run it, `target: site`, `worker_version` = a version id (Cloudflare
-→ Workers & Pages → `auditions-production` → **Deployments**). That version
-comes back whole: its files, its code, its `API_ORIGIN` and its secret. The
-custom domains do not change with it.
+**Site.** Run it, `target: site`, `worker_version` = a version id (each site
+deploy's summary gives the one it made current; also Cloudflare → Workers &
+Pages → `auditions-production` → **Deployments**). That version comes back
+whole: its files, its code, its `API_ORIGIN` and its secret. The custom
+domains do not change with it. A version from before a rotation of the proxy
+secret holds the old one, and `/api` then answers 403: roll back no further
+than the last rotation.
 
 **Both**: `target: both` with both inputs. **Forward again**: run with no
 input (staging's commit) or with the commit.
