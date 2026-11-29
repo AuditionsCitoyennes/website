@@ -4,8 +4,8 @@
 // trusted for nothing but its verification tokens: each one is looked up
 // among pending testimonies, and the address, the name, the audition and the
 // link all come from the database and from this function. A token that
-// matches no pending testimony sends nothing, and a testimony whose email
-// left less than a minute ago is not sent again: each one sent is stamped
+// matches no pending testimony sends nothing, and a link emailed less than a
+// minute ago is not sent again: each testimony sent is stamped
 // (verification_emailed_at) as it is claimed, so calls at the same time send
 // it once.
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
@@ -75,6 +75,7 @@ function requestedTokens(body: unknown): string[] {
 interface PendingTestimony {
   id: string;
   verification_emailed_at: string | null;
+  verification_issued_at: string | null;
   email: string;
   person_name: string;
   verification_token: string;
@@ -185,7 +186,7 @@ const handler = async (req: Request): Promise<Response> => {
     });
     const { data, error } = await db
       .from("testimonies")
-      .select("id, verification_emailed_at, email, person_name, verification_token, auditions(location, date, audition_en_ligne)")
+      .select("id, verification_emailed_at, verification_issued_at, email, person_name, verification_token, auditions(location, date, audition_en_ligne)")
       .in("verification_token", tokens)
       .eq("verification_status", "pending")
       .not("email", "is", null);
@@ -195,20 +196,31 @@ const handler = async (req: Request): Promise<Response> => {
       return json({ error: "No pending testimony for these tokens" }, 404);
     }
 
-    // Claimed in one statement: a row whose email left within the minute
-    // (or that a call at the same time claimed first) is not returned.
+    // Each testimony is claimed by stamping it, on the condition that its
+    // stamp is still the one read (a call at the same time claims it first).
+    // A link that was already emailed less than a minute ago is not claimed;
+    // a link issued since the last email (an admin's correction) is.
     const now = new Date();
-    const cutoff = new Date(now.getTime() - RESEND_AFTER_MS).toISOString();
-    const { data: claimedRows, error: claimError } = await db
-      .from("testimonies")
-      .update({ verification_emailed_at: now.toISOString() })
-      .in("id", rows.map((r) => r.id))
-      .eq("verification_status", "pending")
-      .or(`verification_emailed_at.is.null,verification_emailed_at.lt."${cutoff}"`)
-      .select("id");
-    if (claimError) throw new Error(claimError.message);
-    const claimed = new Set((claimedRows ?? []).map((r: { id: string }) => r.id));
-    const due = rows.filter((r) => claimed.has(r.id));
+    const stamp = now.toISOString();
+    const due: PendingTestimony[] = [];
+    for (const r of rows) {
+      const sentAt = r.verification_emailed_at ? Date.parse(r.verification_emailed_at) : null;
+      const issuedAt = r.verification_issued_at ? Date.parse(r.verification_issued_at) : null;
+      const thisLinkSent = sentAt !== null && (issuedAt === null || sentAt >= issuedAt);
+      if (thisLinkSent && sentAt > now.getTime() - RESEND_AFTER_MS) continue;
+      const claim = db
+        .from("testimonies")
+        .update({ verification_emailed_at: stamp })
+        .eq("id", r.id)
+        .eq("verification_token", r.verification_token)
+        .eq("verification_status", "pending");
+      const { data: claimed, error: claimError } = await (r.verification_emailed_at === null
+        ? claim.is("verification_emailed_at", null)
+        : claim.eq("verification_emailed_at", r.verification_emailed_at)
+      ).select("id");
+      if (claimError) throw new Error(claimError.message);
+      if ((claimed ?? []).length > 0) due.push(r);
+    }
     if (due.length === 0) {
       return json({ error: "Email already sent less than a minute ago" }, 429, { "Retry-After": "60" });
     }
@@ -219,7 +231,7 @@ const handler = async (req: Request): Promise<Response> => {
           .from("testimonies")
           .update({ verification_emailed_at: r.verification_emailed_at })
           .eq("id", r.id)
-          .eq("verification_emailed_at", now.toISOString());
+          .eq("verification_emailed_at", stamp);
       }
     };
 
