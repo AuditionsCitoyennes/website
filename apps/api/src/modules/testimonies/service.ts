@@ -311,12 +311,16 @@ export type LinkOutcome =
   | { sent: false; reason: "failed"; error: string }
   | { sent: false; reason: "recent" };
 
+/** What an admin is told when the provider did not take a verification email (its answer goes to the log). */
+const EMAIL_NOT_SENT = "L'email de vérification n'a pas pu être envoyé";
+
 /**
- * One verification email; whether the provider accepted it, and its refusal
- * otherwise. A testimony sent from the online form gets the form's email
- * (its town hall, its 14 days), any other the one of an audition met in person.
+ * One verification email; whether the provider accepted it. A testimony sent
+ * from the online form gets the form's email (its town hall, its 14 days),
+ * any other the one of an audition met in person.
  */
 async function mailLink(
+  log: FastifyBaseLogger,
   to: { email: string; personName: string },
   token: string,
   audition: EmailContext | null,
@@ -332,16 +336,13 @@ async function mailLink(
       audition ? frDate(audition.date) : "",
     );
     if (report.results[0]?.success === true) return { sent: true };
-    return { sent: false, reason: "failed", error: report.results[0]?.error ?? "Envoi échoué" };
+    log.warn({ err: report.results[0]?.error }, "verification email refused");
+    return { sent: false, reason: "failed", error: EMAIL_NOT_SENT };
   } catch (e) {
-    return {
-      sent: false,
-      reason: "failed",
-      error:
-        e instanceof EmailsDisabledError
-          ? e.message
-          : "L'email de vérification n'a pas pu être envoyé",
-    };
+    if (e instanceof EmailsDisabledError)
+      return { sent: false, reason: "failed", error: e.message };
+    log.warn({ err: e }, "verification email failed");
+    return { sent: false, reason: "failed", error: EMAIL_NOT_SENT };
   }
 }
 
@@ -353,11 +354,14 @@ async function mailFirstLink(
   audition: EmailContext | null,
 ): Promise<LinkOutcome> {
   const outcome = await mailLink(
+    log,
     { email: t.email, personName: t.person_name },
     t.verification_token,
     audition,
   );
-  if (outcome.sent) await markVerificationEmailed(client, log, [t.id]);
+  if (outcome.sent) {
+    await markVerificationEmailed(client, log, [{ id: t.id, token: t.verification_token }]);
+  }
   return outcome;
 }
 
@@ -421,9 +425,39 @@ export async function sendLink(
   ).select("id");
   if (error) return { sent: false, reason: "failed", error: "Le lien n'a pas pu être envoyé" };
   if (!claimed?.length) return { sent: false, reason: "recent" };
+  return mailClaimed(
+    client,
+    log,
+    t.id,
+    to,
+    current,
+    rotate,
+    claim,
+    t.verification_issued_at,
+    audition,
+  );
+}
 
+/**
+ * The email of a link whose minute was taken at `claim` (its issue time
+ * before: `issuedBefore`): `current`, the link the row holds, or a new one
+ * (`rotate`) that replaces it once its email was accepted. Each write after
+ * the email holds only while the row still has the link and the address it
+ * was sent with: an address changed meanwhile has a new link, which waits.
+ */
+async function mailClaimed(
+  client: Client,
+  log: FastifyBaseLogger,
+  id: string,
+  to: { email: string; personName: string },
+  current: string,
+  rotate: boolean,
+  claim: string,
+  issuedBefore: string | null,
+  audition: EmailContext | null,
+): Promise<LinkOutcome> {
   const token = rotate ? randomUUID() : current;
-  const outcome = await mailLink(to, token, audition);
+  const outcome = await mailLink(log, to, token, audition);
   if (outcome.sent) {
     // The new link replaces the old one (its issue time is stamped now), or
     // the same link was sent again: its 14 days run from now.
@@ -433,19 +467,20 @@ export async function sendLink(
         verification_emailed_at: new Date().toISOString(),
         ...(rotate ? { verification_token: token } : {}),
       })
-      .eq("id", t.id)
-      .eq("verification_token", current);
-    if (werr) log.warn({ err: werr, testimony: t.id }, "sent link not stored");
+      .eq("id", id)
+      .eq("verification_token", current)
+      .eq("email", to.email);
+    if (werr) log.warn({ err: werr, testimony: id }, "sent link not stored");
     return outcome;
   }
   // Not sent: the link it held keeps its issue time.
   const { error: rerr } = await client
     .from("testimonies")
-    .update({ verification_issued_at: t.verification_issued_at })
-    .eq("id", t.id)
+    .update({ verification_issued_at: issuedBefore })
+    .eq("id", id)
     .eq("verification_token", current)
     .eq("verification_issued_at", claim);
-  if (rerr) log.warn({ err: rerr, testimony: t.id }, "link issue time not given back");
+  if (rerr) log.warn({ err: rerr, testimony: id }, "link issue time not given back");
   return outcome;
 }
 
@@ -483,7 +518,7 @@ export type CreateTestimonyResult =
 /**
  * Add a testimony to an audition (the route decided the caller manages it);
  * sends a verification email when an email address is provided. The
- * testimony takes `id` when given (the creation's Idempotency-Key): a second
+ * testimony takes `id` when given (from the creation's Idempotency-Key): a second
  * creation with it answers "duplicate" and writes nothing.
  */
 export async function createTestimony(
@@ -588,8 +623,10 @@ export type UpdateTestimonyResult =
  * Update a testimony (the route decided the caller may). If the email is set
  * and any displayed field changed, the testimony goes back to pending and its
  * witness gets a new link (sendLink: the one sent before stays valid until the
- * new one's email is accepted). A changed address is not told the link sent to
- * the old one: until a new email reaches it, the admin list offers to send it.
+ * new one's email is accepted). A changed address gets a new link in the same
+ * write, so the one sent to the old address stops working at once; it is
+ * emailed unless a link was issued less than a minute ago, and until it
+ * reaches the new address the admin list offers to send it.
  * Without an address, the testimony has no link and waits for nobody.
  *
  * Not once its witness has VERIFIED it: from then on the name, the
@@ -658,6 +695,9 @@ export async function updateTestimony(
       : null);
   if (refused) return { kind: "refused", message: refused };
   const needsReverification = Boolean(next.email) && changed;
+  const addressChanged = Boolean(next.email) && next.email !== existing.email;
+  const issuedAt = new Date();
+  const issued = issuedAt.toISOString();
 
   // The witness's fields are written only when they really change — and
   // then under the lock again, in the statement itself: the witness may
@@ -667,26 +707,47 @@ export async function updateTestimony(
   const link = !next.email
     ? // No address: no link, nobody to wait for.
       { verification_status: null, verification_token: null, verification_emailed_at: null }
-    : needsReverification
-      ? {
+    : addressChanged
+      ? // The link sent so far went to another address: a new one, issued now.
+        {
           verification_status: "pending",
-          // A first link: nobody holds an older one.
-          ...(existing.verification_token ? {} : { verification_token: randomUUID() }),
-          // The link sent so far went to another address.
-          ...(next.email !== existing.email ? { verification_emailed_at: null } : {}),
+          verification_token: randomUUID(),
+          verification_issued_at: issued,
+          verification_emailed_at: null,
         }
-      : {};
-  let update = client
-    .from("testimonies")
-    .update(changed ? { ...next, ...link } : { topics: next.topics })
-    .eq("id", id);
-  if (changed) {
-    // (`neq` alone would also skip the rows that have no status at all.)
-    update = update.or("verification_status.is.null,verification_status.neq.verified");
-  }
-  const { data: updated, error } = await update
-    .select(`${ADMIN_COLUMNS}, ${LINK_COLUMNS}`)
-    .maybeSingle();
+      : needsReverification
+        ? {
+            verification_status: "pending",
+            // A first link: nobody holds an older one.
+            ...(existing.verification_token ? {} : { verification_token: randomUUID() }),
+          }
+        : {};
+  // With `pastTheMinute`, only while the last link is over a minute old:
+  // the write that takes the minute for the new address's email.
+  const write = (pastTheMinute: boolean) => {
+    let update = client
+      .from("testimonies")
+      .update(changed ? { ...next, ...link } : { topics: next.topics })
+      .eq("id", id);
+    if (changed) {
+      // (`neq` alone would also skip the rows that have no status at all.)
+      update = update.or("verification_status.is.null,verification_status.neq.verified");
+    }
+    if (pastTheMinute) {
+      update = existing.verification_issued_at
+        ? update.lt(
+            "verification_issued_at",
+            new Date(issuedAt.getTime() - LINK_REISSUE_GAP_MS).toISOString(),
+          )
+        : update.is("verification_issued_at", null);
+    }
+    return update.select(`${ADMIN_COLUMNS}, ${LINK_COLUMNS}`).maybeSingle();
+  };
+  let { data: updated, error } = await write(addressChanged);
+  const claimed = addressChanged && !error && updated !== null;
+  // A link was issued less than a minute ago (or the row changed meanwhile):
+  // saved all the same, its email waits.
+  if (addressChanged && !error && !updated) ({ data: updated, error } = await write(false));
   if (error) return { kind: "dbError", message: error.message };
   if (!updated) {
     // Nothing written: verified in the meantime, or gone.
@@ -709,19 +770,33 @@ export async function updateTestimony(
     ...(sameTopics ? [] : ["topics"]),
   ];
 
-  // A new link for what changed: the one it held is replaced once the new
-  // one's email is accepted; a first link is sent as it is.
+  // A new address's link, written above, is sent once its minute was taken.
+  // Otherwise a new link for what changed: the one it held is replaced once
+  // the new one's email is accepted; a first link is sent as it is.
   let emailSent = false;
   let row: StoredTestimony = updated;
-  if (needsReverification && updated.email && updated.verification_token) {
-    const outcome = existing.verification_token
-      ? await sendLink(client, log, updated, audition, true)
-      : await mailFirstLink(
+  const mailNow = needsReverification && (!addressChanged || claimed);
+  if (mailNow && updated.email && updated.verification_token) {
+    const outcome = addressChanged
+      ? await mailClaimed(
           client,
           log,
-          { ...updated, email: updated.email, verification_token: updated.verification_token },
+          id,
+          { email: updated.email, personName: updated.person_name },
+          updated.verification_token,
+          false,
+          issued,
+          existing.verification_issued_at,
           audition,
-        );
+        )
+      : existing.verification_token
+        ? await sendLink(client, log, updated, audition, true)
+        : await mailFirstLink(
+            client,
+            log,
+            { ...updated, email: updated.email, verification_token: updated.verification_token },
+            audition,
+          );
     emailSent = outcome.sent;
     const { data: after } = await client
       .from("testimonies")
