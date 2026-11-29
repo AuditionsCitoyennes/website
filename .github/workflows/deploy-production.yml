@@ -181,6 +181,26 @@ jobs:
               fail "staging's site runs $staging_site_version and the site changed up to $sha: deploy staging first, or give the commit"
             fi
           fi
+          # Production takes nothing older than the commit that brought this
+          # workflow: before it, neither the API nor the site was made for
+          # production.
+          first=$(git log --diff-filter=A --format=%H "$GITHUB_SHA" -- .github/workflows/deploy-production.yml | tail -1)
+          [[ "$first" =~ $sha_re ]] || fail "no commit of dev's history adds this workflow"
+          if [ -n "$sha" ] && ! git merge-base --is-ancestor "$first" "$sha"; then
+            fail "$sha is older than $first, which brought production's deploy: production takes nothing before it"
+          fi
+          # The production Worker's settings in the file wrangler reads: the
+          # commit's for a deploy, this workflow's for a rollback.
+          if $site; then
+            worker_file="$RUNNER_TEMP/wrangler.jsonc"
+            if [ -n "$WORKER_VERSION" ]; then
+              cp apps/web/wrangler.jsonc "$worker_file"
+            else
+              git show "$sha:apps/web/wrangler.jsonc" > "$worker_file" || fail "$sha has no apps/web/wrangler.jsonc"
+            fi
+            worker=$(node scripts/deploy/productionSite.ts worker "$worker_file") || fail "${sha:-this workflow}: ${worker#::error::}"
+            echo "$worker"
+          fi
           {
             echo "sha=$sha"
             echo "api=$api"
