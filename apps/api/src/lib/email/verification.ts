@@ -31,9 +31,16 @@ export const VERIFICATION_SUBJECT = "Validez votre témoignage – Auditions Cit
 
 // ---- What a typed text may show of itself in an email -------------------------
 
-/** A web address, with or without its scheme. */
-const WEB_ADDRESS =
-  /(?:[a-z][a-z0-9+.-]*:\/\/|www\.)\S*|[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.[a-z]{2,24}(?=$|[\s/:?#])\S*/giu;
+/** A web address written with its scheme or its « www. ». */
+const WEB_ADDRESS = /(?:[a-z][a-z0-9+.-]*:\/\/|www\.)\S*/giu;
+
+/**
+ * A dot a letter follows, as between a host's name and its top-level domain
+ * (« site.fr », « пример.рф », « site。com »), and as in « J.Dupont » or
+ * « bd.Gambetta ». A space after it leaves no host for a mail client to turn
+ * into a link, and the name or the place reads the same.
+ */
+const DOT_BEFORE_LETTER = /[.\u3002\uFF0E\uFF61](?=\p{L})/gu;
 
 /** The longest name an email shows. */
 const NAME_MAX = 80;
@@ -41,11 +48,17 @@ const NAME_MAX = 80;
 /**
  * A text someone typed (a witness's name, an audition's place), as an email
  * shows it: on one line, without web addresses (the email's only links are
- * its own), at most `max` characters. Sent from the site's domain, it must
- * not read as the site's own words or carry a link of someone else's.
+ * its own: an address with a scheme or « www. » is left out, a bare host
+ * written with a space after its dots), at most `max` characters. Sent from
+ * the site's domain, it must not read as the site's own words or carry a
+ * link of someone else's.
  */
 export function emailLine(text: string, max: number): string {
-  const line = cleanLine(text).replace(WEB_ADDRESS, " ").replace(/\s+/g, " ").trim();
+  const line = cleanLine(text)
+    .replace(WEB_ADDRESS, " ")
+    .replace(DOT_BEFORE_LETTER, ". ")
+    .replace(/\s+/g, " ")
+    .trim();
   const characters = [...line];
   return characters.length > max
     ? `${characters
@@ -72,9 +85,9 @@ async function refusal(res: Response): Promise<string> {
 // ---- The in-person testimony's email -------------------------------------------
 
 const VALIDATE_TEXT =
-  "Il paraît sur le site avec l'audition, sans la mention « Vérifié » tant que vous ne l'avez pas validé. Relisez-le, corrigez-le si besoin et validez-le : ce lien permet de le valider pendant 14 jours.";
+  "Il est publié sur le site avec l'audition, ou le sera dès sa mise en ligne, sans la mention « Vérifié » tant que vous ne l'avez pas validé. Relisez-le, corrigez-le si besoin et validez-le : ce lien permet de le valider pendant 14 jours.";
 const DELETE_TEXT =
-  "Vous n'avez pas participé à cette audition, ou vous ne souhaitez pas que ce témoignage soit publié ? Supprimez-le avec le même lien : c'est possible à tout moment avant sa validation, puis pendant 14 jours après. Sans réponse de votre part, il reste publié.";
+  "Vous n'avez pas participé à cette audition, ou vous ne souhaitez pas que ce témoignage soit publié ? Supprimez-le avec le même lien : c'est possible à tout moment avant sa validation, puis pendant 14 jours après. Sans réponse de votre part, il reste avec l'audition, sans la mention « Vérifié ».";
 
 /**
  * The HTML a witness receives: the shared chrome around this body. Its

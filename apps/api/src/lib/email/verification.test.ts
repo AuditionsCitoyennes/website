@@ -72,14 +72,45 @@ test("a fixed subject; the name only in the body, after the greeting, on one lin
   const lines = mail.text.split("\n");
   assert.equal(lines[0], "Bonjour,");
   const named = lines.find((l) => l.startsWith("Nom indiqué : "));
-  assert.equal(named, "Nom indiqué : Jeanne Martin, bénévole. Voir aussi:");
+  assert.equal(named, "Nom indiqué : Jeanne Martin, bénévole. Voir aussi: EXEMPLE. COM/x");
   for (const part of [mail.text, mail.html]) {
     assert.doesNotMatch(part, /exemple-site\.app|exemple\.fr|EXEMPLE\.COM|ailleurs\.test/);
     assert.match(part, /https:\/\/site\.test\/verifier\/11111111-/);
   }
   assert.match(mail.html, /<h2[^>]*>\s*Bonjour,\s*<\/h2>/);
   assert.match(mail.text, /valider pendant 14 jours/);
-  assert.match(mail.text, /Sans réponse de votre part, il reste publié\./);
+  assert.match(mail.text, /Sans réponse de votre part, il reste avec l'audition/);
+});
+
+test("a bare host keeps no dot a letter follows, whatever comes after it; a name or a place reads the same", async () => {
+  const cases: [string, string][] = [
+    ["Paul site.fr.", "Paul site. fr."],
+    ["Paul site.fr,", "Paul site. fr,"],
+    ["Paul (site.fr)", "Paul (site. fr)"],
+    ["«site.fr»", "«site. fr»"],
+    ["Paul site.fr!", "Paul site. fr!"],
+    ['Paul site.fr\' et "site.fr"', 'Paul site. fr\' et "site. fr"'],
+    ["Marie exemple-ville.fr. Merci", "Marie exemple-ville. fr. Merci"],
+    ["voir sur exemple-site.app.", "voir sur exemple-site. app."],
+    ["пример.рф и 例子.中国", "пример. рф и 例子. 中国"],
+    ["site\u3002com site\uFF0Ecom site\uFF61com", "site. com site. com site. com"],
+    ["J.Dupont", "J. Dupont"],
+    ["Marie-Claire St.Martin", "Marie-Claire St. Martin"],
+    ["Centre social A.Camus, 12 bd.Gambetta", "Centre social A. Camus, 12 bd. Gambetta"],
+    ["12.5 km, 3.", "12.5 km, 3."],
+  ];
+  for (const [typed, shown] of cases) assert.equal(email.emailLine(typed, 80), shown, typed);
+
+  await email.sendVerificationEmails(
+    [witness(3, "Jeanne, voir aussi exemple-site.app.")],
+    "Place Lazare Goujon exemple-ville.fr, Villeurbanne",
+    "1 mai 2026",
+  );
+  const [mail] = sent();
+  for (const part of [mail.text, mail.html]) {
+    assert.doesNotMatch(part, /exemple-site\.app|exemple-ville\.fr/);
+    assert.match(part, /Place Lazare Goujon exemple-ville\. fr, Villeurbanne/);
+  }
 });
 
 test("a name is cut to 80 characters; an ordinary one is left as typed; none, no line", async () => {
@@ -162,7 +193,7 @@ test("300 admins' emails in 24 hours: past them, each is reported not sent, in i
     "Lyon",
     "1 mai 2026",
   );
-  const sentBefore = 1 + 1 + 150;
+  const sentBefore = 1 + 1 + 1 + 150;
   const left = email.DAILY_ALLOWANCE - sentBefore;
   assert.equal(report.sent, left);
   report.results.forEach((r, i) => {
@@ -214,7 +245,7 @@ const EXPECTED = `<!DOCTYPE html>
                 </tr>
               </table>
               <p style="margin: 0 0 28px 0; font-size: 16px; color: #1a1f28;">
-                Il paraît sur le site avec l'audition, sans la mention « Vérifié » tant que vous ne l'avez pas validé. Relisez-le, corrigez-le si besoin et validez-le : ce lien permet de le valider pendant 14 jours.
+                Il est publié sur le site avec l'audition, ou le sera dès sa mise en ligne, sans la mention « Vérifié » tant que vous ne l'avez pas validé. Relisez-le, corrigez-le si besoin et validez-le : ce lien permet de le valider pendant 14 jours.
               </p>
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
                 <tr>
@@ -227,7 +258,7 @@ const EXPECTED = `<!DOCTYPE html>
                 </tr>
               </table>
               <p style="margin: 0 0 8px 0; font-size: 14px; color: #737a82;">
-                Vous n'avez pas participé à cette audition, ou vous ne souhaitez pas que ce témoignage soit publié ? Supprimez-le avec le même lien : c'est possible à tout moment avant sa validation, puis pendant 14 jours après. Sans réponse de votre part, il reste publié.
+                Vous n'avez pas participé à cette audition, ou vous ne souhaitez pas que ce témoignage soit publié ? Supprimez-le avec le même lien : c'est possible à tout moment avant sa validation, puis pendant 14 jours après. Sans réponse de votre part, il reste avec l'audition, sans la mention « Vérifié ».
               </p>
               <p style="margin: 0; font-size: 13px; color: #737a82;">
                 Si le bouton ne fonctionne pas, copiez ce lien dans votre navigateur :<br>
