@@ -1,7 +1,8 @@
-// A small in-memory, fixed-window rate limiter — for the one public form that
-// sends emails to addresses typed by strangers, and the place reads' misses.
-// Per process: enough for a single API instance; a shared store would be
-// needed beyond that.
+// A small in-memory, fixed-window rate limiter — a first line for the one
+// public form that sends emails to addresses typed by strangers (its limits
+// that must hold across restarts are counted in the database), and the place
+// reads' misses. Per process: enough for a single API instance; a shared
+// store would be needed beyond that.
 
 interface Window {
   until: number;
@@ -99,28 +100,8 @@ export function forceHits(rules: readonly HitRule[]): void {
   }
 }
 
-// The site-wide ceiling lives apart: a flood of keys must never evict it.
-const global: Window = { until: 0, count: 0 };
-
-/** One more hit on the site-wide ceiling: false once `max` within `windowMs`. */
-export function allowGlobalHit(max: number, windowMs: number): boolean {
-  const now = Date.now();
-  if (global.until <= now) {
-    global.until = now + windowMs;
-    global.count = 0;
-  }
-  return hit(global, max);
-}
-
-/**
- * The key a visitor is counted under: their IPv4 address, or the /64 of their
- * IPv6 one (a single connection usually holds a whole /64).
- */
-export function clientKey(ip: string): string {
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
-  if (mapped) return mapped[1];
-  if (!ip.includes(":")) return ip;
-  // Spelled out in full first, so one /64 has one key however it is written.
+/** An IPv6 address's eight groups, spelled out in full (one address, one spelling). */
+function ipv6Groups(ip: string): string[] {
   const address = ip.split("%")[0].toLowerCase();
   const [head, tail] = address.split("::");
   const front = head ? head.split(":") : [];
@@ -129,8 +110,31 @@ export function clientKey(ip: string): string {
     tail === undefined
       ? front
       : [...front, ...Array(8 - front.length - back.length).fill("0"), ...back];
-  return `${groups
-    .slice(0, 4)
-    .map((g) => (parseInt(g, 16) || 0).toString(16))
-    .join(":")}::/64`;
+  return groups.map((g) => (parseInt(g, 16) || 0).toString(16));
+}
+
+/** The IPv4 address an IPv4-mapped IPv6 address holds, or null. */
+function mappedIpv4(ip: string): string | null {
+  return /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip)?.[1] ?? null;
+}
+
+/**
+ * The key a visitor is counted under: their IPv4 address, or the /64 of their
+ * IPv6 one (a single connection usually holds a whole /64).
+ */
+export function clientKey(ip: string): string {
+  const mapped = mappedIpv4(ip);
+  if (mapped) return mapped;
+  if (!ip.includes(":")) return ip;
+  return `${ipv6Groups(ip).slice(0, 4).join(":")}::/64`;
+}
+
+/**
+ * The wider network an IPv6 visitor is counted under as well: its /48 (what
+ * one site or one subscriber is usually routed, so many /64 keys). Null for
+ * an IPv4 address, whose key is already the address itself.
+ */
+export function clientNetworkKey(ip: string): string | null {
+  if (mappedIpv4(ip) || !ip.includes(":")) return null;
+  return `${ipv6Groups(ip).slice(0, 3).join(":")}::/48`;
 }
