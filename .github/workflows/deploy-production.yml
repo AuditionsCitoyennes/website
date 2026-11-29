@@ -51,7 +51,6 @@ env:
   # Production's Supabase project, shared with the previous site until it is
   # switched off. Public: the browser gets it anyway.
   SUPABASE_URL: https://nnnhefcdanzxsgnaletc.supabase.co
-  WORKER: auditions-production
 
 jobs:
   plan:
@@ -98,8 +97,11 @@ jobs:
           PROD_REHEARSAL_HOST: ${{ vars.PROD_REHEARSAL_HOST }}
           PROD_ATTACH_DOMAINS: ${{ vars.PROD_ATTACH_DOMAINS }}
         run: |
-          hosts=$(node scripts/deploy/productionSite.ts hosts apps/web/wrangler.jsonc)
+          # Its error line is printed whether it fails or not.
+          status=0
+          hosts=$(node scripts/deploy/productionSite.ts hosts apps/web/wrangler.jsonc) || status=$?
           echo "$hosts"
+          [ "$status" = 0 ] || exit 1
           echo "$hosts" >> "$GITHUB_OUTPUT"
 
       - name: What is deployed
@@ -128,7 +130,8 @@ jobs:
             *) fail "unknown target $TARGET" ;;
           esac
 
-          staging_api=$(node scripts/deploy/productionSite.ts staging-api apps/web/wrangler.jsonc)
+          staging_api=$(node scripts/deploy/productionSite.ts staging-api apps/web/wrangler.jsonc) ||
+            fail "${staging_api#::error::}"
           # Read for every run (the summary says them); needed for the default.
           staging_api_version=$(curl -sS --fail --max-time 15 "$staging_api/health" | jq -r '.version // empty' || true)
           staging_site_version=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow deploy-staging-web.yml \
