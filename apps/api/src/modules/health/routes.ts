@@ -3,7 +3,7 @@ import { config, hasServiceRole } from "../../config";
 import { byteLrus, type Resident } from "../../lib/byteLru";
 import { cacheFamilies } from "../../lib/cache";
 import { dbGate } from "../../lib/dbGate";
-import { visitorIp } from "../../lib/visitor";
+import { fromProxy, visitorIp } from "../../lib/visitor";
 
 export default async function healthRoutes(app: FastifyInstance) {
   // Also under /api: the path the site's proxy forwards, so that a check
@@ -16,6 +16,13 @@ const MB = 1024 * 1024;
 const mb = (bytes: number) => Math.round((bytes / MB) * 10) / 10;
 
 async function health(req: FastifyRequest<{ Querystring: { details?: string } }>) {
+  // Production tells a visitor that it is up, nothing more. The version and
+  // the rest are for a deploy check: a call that carries the proxy's secret
+  // and no visitor address — the site's proxy always sends one.
+  const visitor =
+    config.APP_ENV === "production" &&
+    !(fromProxy(req) && req.headers["x-visitor-ip"] === undefined);
+  if (visitor) return { status: "ok" };
   return {
     status: "ok",
     serviceRole: hasServiceRole,

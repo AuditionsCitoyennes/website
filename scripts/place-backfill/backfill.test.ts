@@ -893,7 +893,7 @@ test("the API's configuration, if anything loaded it, would stop on the generato
   const dir = mkdtempSync(join(scratch, "config-"));
   writeFileSync(
     join(dir, ".env"),
-    "SUPABASE_URL=http://127.0.0.1:1\nSUPABASE_ANON_KEY=anon\nSUPABASE_SERVICE_ROLE_KEY=service\n",
+    "APP_ENV=local\nSUPABASE_URL=http://127.0.0.1:1\nSUPABASE_ANON_KEY=anon\nSUPABASE_SERVICE_ROLE_KEY=service\n",
   );
   const config = fileURLToPath(new URL("../../apps/api/src/config.ts", import.meta.url));
   const isolate = fileURLToPath(new URL("./isolate.ts", import.meta.url));
