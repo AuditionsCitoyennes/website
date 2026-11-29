@@ -5,10 +5,13 @@
 // and the name come from the database, and the decision follows the API's
 // order (apps/api/src/modules/admin/routes.ts) through approve_registration:
 //   approve: the account must be a registration (address confirmed, no role,
-//     no identity whose provider did not vouch for the address); a password
-//     it has is replaced; the role is given and its sessions ended; the
-//     journal; an email with a link to choose its password on the old site's
-//     /reset-password (a Google account: where to sign in);
+//     no identity whose provider did not vouch for the address); an account
+//     with a password is closed while it is approved (banned, so no sign-in
+//     or refresh; once Auth's requests under way have landed its password is
+//     replaced, which ends its sessions; once theirs have landed, replaced
+//     again); the role is given and its sessions ended; the ban is lifted;
+//     the journal; an email with a link to choose its password on the old
+//     site's /reset-password (else where to sign in);
 //   decline: never the caller's own account nor an account holding a role;
 //     the account is deleted, then the journal and the email.
 // Any other state answers 409 and sends nothing; without approve_registration
@@ -25,6 +28,13 @@ const PUBLIC_SITE_URL = (Deno.env.get("PUBLIC_SITE_URL") ?? "https://auditionsci
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // The longest name an email greets.
 const NAME_MAX = 80;
+// How long an Auth request already under way may still take to land: Auth
+// checks a session or a ban when a request arrives, then hashes a password
+// before it writes.
+const AUTH_SETTLE_MS = 3_000;
+// The ban that closes an account while it is approved: longer than the
+// approval can last, so that it ends by itself if the approval stops halfway.
+const CLOSED_FOR = "600s";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -166,8 +176,9 @@ interface Email {
   text: string;
 }
 
-/** The approval email: with `passwordLink`, the link to choose the password. */
-function approvalEmail(name: string, passwordLink: string | null): Email {
+/** The approval email: with `passwordLink`, the link to choose the password;
+ *  else where to sign in, with Google when `withGoogle`. */
+function approvalEmail(name: string, passwordLink: string | null, withGoogle: boolean): Email {
   const signIn = `${PUBLIC_SITE_URL}/auth`;
   if (passwordLink) {
     const subject = "Votre compte est validé : choisissez votre mot de passe";
@@ -194,8 +205,7 @@ function approvalEmail(name: string, passwordLink: string | null): Email {
     };
   }
   const subject = "Votre compte est validé";
-  const intro =
-    "Votre inscription a été acceptée. Connectez-vous avec Google pour accéder à l'espace d'administration :";
+  const intro = `Votre inscription a été acceptée. Connectez-vous${withGoogle ? " avec Google" : ""} pour accéder à l'espace d'administration :`;
   return {
     subject,
     html: page(subject, [greeting(name), paragraph(intro), button(signIn, "Accéder à l'administration")].join("\n")),
@@ -225,16 +235,18 @@ const handler = async (req: Request): Promise<Response> => {
     } catch {
       return json({ error: "Requête invalide" }, 400);
     }
-    const { action, userId, accessToken } = body ?? {};
+    const { action, userId: givenId, accessToken } = body ?? {};
     if (
       (action !== "approve" && action !== "decline") ||
-      typeof userId !== "string" ||
-      !UUID.test(userId) ||
+      typeof givenId !== "string" ||
+      !UUID.test(givenId) ||
       typeof accessToken !== "string" ||
       accessToken === ""
     ) {
       return json({ error: "Requête invalide" }, 400);
     }
+    // One spelling of the id, for the one-decision-at-a-time rule and the own-account check.
+    const userId = givenId.toLowerCase();
 
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const callerClient = createClient(supabaseUrl, Deno.env.get("SUPABASE_ANON_KEY")!, {
@@ -269,8 +281,32 @@ const handler = async (req: Request): Promise<Response> => {
       const bytes = crypto.getRandomValues(new Uint8Array(32));
       const random = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       // One character of each class a password policy may require, then 32 random bytes.
+      // Auth then ends every session of the account.
       const { error } = await adminClient.auth.admin.updateUserById(userId, { password: `Aa1-${random}` });
       if (error) throw new Error(`password replacement: ${error.message}`);
+    };
+    const setBan = async (duration: string) => {
+      const { error } = await adminClient.auth.admin.updateUserById(userId, { ban_duration: duration });
+      if (error) throw new Error(`ban ${duration}: ${error.message}`);
+    };
+    const settle = () => new Promise((resolve) => setTimeout(resolve, AUTH_SETTLE_MS));
+    // The approval, once the account has no session left and a password no
+    // one knows, with no sign-in possible in between; the ban is lifted at
+    // the end, unless the account was banned before.
+    const whileClosed = async (bannedBefore: boolean): Promise<Registration> => {
+      if (!bannedBefore) await setBan(CLOSED_FOR);
+      try {
+        await settle();
+        await replacePassword();
+        await settle();
+        await replacePassword();
+        return await registration(false);
+      } finally {
+        if (!bannedBefore) {
+          // Not lifted: it ends by itself (CLOSED_FOR).
+          await setBan("none").catch((e) => console.error("ban not lifted:", e instanceof Error ? e.message : String(e)));
+        }
+      }
     };
     const journal = async (name: string, account: Registration) => {
       const { error } = await adminClient.rpc("insert_audit_log", {
@@ -302,10 +338,18 @@ const handler = async (req: Request): Promise<Response> => {
     const approve = async (): Promise<Response> => {
       const check = await registration(true);
       if (check.outcome !== "approvable") return notDecidable(check.outcome);
-      if (check.has_password) await replacePassword();
-      const done = await registration(false);
+      const { data: found, error: readError } = await adminClient.auth.admin.getUserById(userId);
+      if (readError?.status === 404) return notDecidable("not_found");
+      if (readError || !found?.user) throw new Error(`account read: ${readError?.message ?? "no account"}`);
+      // Auth answers banned_until; this supabase-js version's User type does not name it.
+      const { banned_until: bannedUntil } = found.user as { banned_until?: string | null };
+      const bannedBefore = Date.parse(bannedUntil ?? "") > Date.now();
+      const withGoogle = (found.user.identities ?? []).some((i) => i.provider === "google");
+
+      const done = check.has_password ? await whileClosed(bannedBefore) : await registration(false);
       if (done.outcome !== "approved") return notDecidable(done.outcome);
-      // A password set between the two reads: replaced too (no session survived the approval).
+      // A password set from one of its sessions between the two reads:
+      // replaced too, and those sessions end with it.
       if (done.has_password && !check.has_password) await replacePassword();
       const address = done.email as string;
       await journal("registration_approved", done);
@@ -323,7 +367,7 @@ const handler = async (req: Request): Promise<Response> => {
         }
         link = data.properties.action_link;
       }
-      await send(address, approvalEmail(greetingName(done.username, address), link));
+      await send(address, approvalEmail(greetingName(done.username, address), link, withGoogle));
       return json({ success: true, action: "approved" });
     };
 
