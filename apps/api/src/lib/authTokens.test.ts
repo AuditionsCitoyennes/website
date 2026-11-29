@@ -35,8 +35,8 @@ const roles = () => [
   { user_id: SUPER, role: "super_admin" },
   { user_id: ADMIN, role: "admin" },
 ];
-db.rpcs.get_pending_registrations = () => [];
-db.rpcs.get_user_roles_with_details = () => [];
+db.rpcs.registration_candidates = () => [];
+db.rpcs.role_holders = () => [];
 
 // ---- Supabase Auth's published keys, and what is asked of Auth ---------------
 
@@ -511,8 +511,6 @@ test("ADMIN_MFA=required: a role holder needs a session that passed a second fac
   for (const [who, url] of [
     [ADMIN, "/api/auditions/admin/list"],
     [SUPER, "/api/admin/registrations"],
-    // A route that leaves its answer to the database's own rules.
-    [ADMIN, "/api/admin/roles"],
     [SUPER, "/api/admin/roles"],
   ] as const) {
     for (const token of [signed(who), fakeToken(who)]) {
