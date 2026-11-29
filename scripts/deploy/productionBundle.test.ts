@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bundleProblems, type BuiltFile } from "./productionBundle";
+import { bundleProblems, TOOL_CHUNKS, type BuiltFile } from "./productionBundle";
 
 const SUPABASE = "https://made-up-project.supabase.co";
 const STYLE = "mapbox://styles/made-up/style";
@@ -103,11 +103,75 @@ test("the whole site kept out of search engines: a page's noindex, a site-wide h
       "_headers: an X-Robots-Tag on every page, which keeps the site out of search engines",
     ]);
   }
+  for (const meta of [
+    '<meta name="robots" content="none">',
+    "<meta content=none name=googlebot>",
+  ]) {
+    assert.deepEqual(bundleProblems(build({ "index.html": meta })), [
+      'index.html: a robots meta tag "none", which keeps pages out of search engines',
+    ]);
+  }
+  assert.deepEqual(
+    bundleProblems(build({ "index.html": '<meta name="robots" content="index, follow">' })),
+    [],
+  );
   assert.deepEqual(bundleProblems(build({ "robots.txt": "User-agent: *\nDisallow: /\n" })), [
     "robots.txt: `Disallow: /`, which turns every search engine away",
   ]);
   // A comment that says the word is no header.
   assert.deepEqual(bundleProblems(build({ _headers: "# noindex on staging\n/*\n  A: b" })), []);
+});
+
+test("every tool chunk the check knows is a file apps/web loads on demand, under that name", () => {
+  const src = fileURLToPath(new URL("../../apps/web/src", import.meta.url));
+  const sources = readdirSync(src, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile() && /\.(?:ts|vue)$/.test(entry.name))
+    .map((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8"))
+    .join("\n");
+  for (const chunk of TOOL_CHUNKS) {
+    // A chunk is named after the file a dynamic import() loads: renamed or
+    // imported statically, it no longer comes out under this name.
+    assert.match(
+      sources,
+      new RegExp(`import\\(\\s*["'][^"']*/${chunk}(?:\\.vue|\\.ts)?["']\\s*\\)`),
+      chunk,
+    );
+  }
+});
+
+test("a secret key: Supabase's, or a legacy token of the service role, in a file or a setting", () => {
+  const secret = `sb_secret_${"Q".repeat(31)}`;
+  const token = (role: string) =>
+    [
+      Buffer.from('{"alg":"HS256","typ":"JWT"}').toString("base64url"),
+      Buffer.from(JSON.stringify({ iss: "supabase", role })).toString("base64url"),
+      "c2lnbmF0dXJl",
+    ].join(".");
+  for (const key of [secret, token("service_role")]) {
+    const problems = bundleProblems(build({ "assets/env-Aa11Bb22.js": `k="${key}"` }));
+    assert.equal(problems.length, 1, key);
+    assert.match(
+      problems[0],
+      /^assets\/env-Aa11Bb22\.js: a secret key \((sb_secret_…|a service_role token)\)$/,
+    );
+    assert.ok(!problems[0].includes(key));
+    const named = bundleProblems(build({ "index.html": `<div id="app"></div>${key}` }), [
+      { name: "VITE_SUPABASE_PUBLISHABLE_KEY", value: key },
+    ]);
+    assert.ok(
+      named.includes(
+        "VITE_SUPABASE_PUBLISHABLE_KEY is a secret key: a build holds public values only",
+      ),
+    );
+    assert.ok(!named.join("\n").includes(key));
+  }
+  // supabase-js holds the prefix itself, to tell keys apart; the public key's token is no secret.
+  assert.deepEqual(
+    bundleProblems(
+      build({ "assets/supabase-Cc33Dd44.js": `e.startsWith("sb_secret_");a="${token("anon")}"` }),
+    ),
+    [],
+  );
 });
 
 test("a setting the build should hold: named when it is empty or absent, its value never shown", () => {
