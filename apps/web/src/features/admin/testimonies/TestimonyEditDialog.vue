@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import type { Testimony } from "@ac/shared";
+import type { ManagedTestimony } from "@ac/shared";
 import { api, ApiError } from "@/shared/api/client";
 import { useToast } from "@/shared/ui/toast/useToast";
 import ModalDialog from "@/shared/ui/dialog/ModalDialog.vue";
 
 const props = defineProps<{
   open: boolean;
-  testimony: Testimony | null;
+  testimony: ManagedTestimony | null;
 }>();
 
 const emit = defineEmits<{
@@ -55,22 +55,25 @@ async function handleSave() {
 
   loading.value = true;
   try {
-    const result = await api.patch<{ needsReverification: boolean; reverificationSent: boolean }>(
-      `/api/testimonies/${props.testimony.id}`,
-      {
-        person_name: form.value.person_name,
-        person_info: form.value.person_info || null,
-        content: form.value.content,
-        email: form.value.email || null,
-      },
-    );
+    const result = await api.patch<{
+      needsReverification: boolean;
+      reverificationSent: boolean;
+      testimony: ManagedTestimony;
+    }>(`/api/testimonies/${props.testimony.id}`, {
+      person_name: form.value.person_name,
+      person_info: form.value.person_info || null,
+      content: form.value.content,
+      email: form.value.email || null,
+    });
     toast({
       title: "Succès!",
-      description: result.needsReverification
-        ? result.reverificationSent
+      description: !result.needsReverification
+        ? "Témoignage mis à jour"
+        : result.reverificationSent
           ? "Témoignage mis à jour et email de vérification envoyé"
-          : "Témoignage mis à jour (l'email de vérification n'a pas pu être envoyé)"
-        : "Témoignage mis à jour",
+          : result.testimony.email_unsent
+            ? "Témoignage mis à jour, mais l'email de vérification n'a pas pu partir : renvoyez-le depuis la liste dans une minute"
+            : "Témoignage mis à jour : le lien déjà envoyé à son auteur reste valable",
     });
     emit("updated");
     emit("close");

@@ -12,11 +12,13 @@ import {
   type CreateAuditionInput,
   type Database,
   type PlacePick,
-  type Testimony,
+  type PublicAudition,
+  type PublicAuditionDetail,
   type UpdateAuditionInput,
 } from "@ac/shared";
-import { mapSource } from "../../config";
-import { publicClient } from "../../lib/supabase";
+import { hasServiceRole, mapSource } from "../../config";
+import { buildResponse, type CachedResponse } from "../../lib/cache";
+import { adminClient, publicClient } from "../../lib/supabase";
 import { PAGE, quoted, selectAll } from "../../lib/paging";
 import { guardPublishedAuditions } from "../../lib/guards";
 import {
@@ -55,6 +57,35 @@ export interface DbError {
 
 export { onlinePlaceOf, placeKeyOf };
 
+/**
+ * The client of the public reads: the service role, the visibility rules
+ * restated in each read (the public key's policies say the same); the public
+ * key itself without the service key (a developer's setup).
+ */
+export const publicReader = (): Client => (hasServiceRole ? adminClient : publicClient);
+
+/** What the public reads send of an audition (PublicAudition), as a select. */
+export const PUBLIC_AUDITION_COLUMNS =
+  "id, title, date, location, content, status, audition_en_ligne, citycode, place, lat, lng, created_at";
+
+/** An audition cut down to what a visitor may read. */
+export function publicAuditionOf<A extends PublicAudition>(a: A): PublicAudition {
+  return {
+    id: a.id,
+    title: a.title,
+    date: a.date,
+    location: a.location,
+    content: a.content,
+    status: a.status,
+    audition_en_ligne: a.audition_en_ligne,
+    citycode: a.citycode,
+    place: a.place,
+    lat: a.lat,
+    lng: a.lng,
+    created_at: a.created_at,
+  };
+}
+
 /** The auditions after `last` in `date desc, id` order, as a PostgREST `or` filter. */
 const afterByDate = (last: { date: string; id: string }) =>
   `date.lt.${last.date},and(date.eq.${last.date},id.gt.${last.id})`;
@@ -62,11 +93,14 @@ const afterByDate = (last: { date: string; id: string }) =>
 /**
  * Published auditions with their visible (verified) testimony counts, newest
  * first. Same-day auditions come by id: the pages need a total order, and the
- * map's groups, built in this order, come out the same on every fill.
+ * map's groups, built in this order, come out the same on every fill. Whole
+ * rows: the map places them from their stored place (it sends none of that);
+ * /api/auditions sends each as publicAuditionOf cuts it.
  */
 export async function fetchPublishedAuditions(): Promise<AuditionWithCount[]> {
+  const client = publicReader();
   const { data, error } = await selectAll((last?: Audition) => {
-    const q = publicClient
+    const q = client
       .from("auditions")
       .select("*")
       .eq("status", "published")
@@ -84,7 +118,7 @@ export async function fetchPublishedAuditions(): Promise<AuditionWithCount[]> {
     (last?: { audition_id: string | null }) => {
       // The audition-less row is of no use here, and as a page's last row it
       // would make the next page's keyset `gt.null`.
-      const q = publicClient
+      const q = client
         .from("audition_testimony_counts")
         .select("audition_id, total_count, verified_count")
         .not("audition_id", "is", null)
@@ -105,13 +139,11 @@ export async function fetchPublishedAuditions(): Promise<AuditionWithCount[]> {
       .map((audition) => {
         const c = counts.get(audition.id);
         // What the public sees: every testimony of an ordinary audition, only
-        // the verified ones of an online audition. The view does not apply the
-        // testimonies policies that hide the others, so the rule is restated.
+        // the verified ones of an online audition (the view counts both).
         const testimony_count = (audition.audition_en_ligne ? c?.verified : c?.total) ?? 0;
         return { ...audition, testimony_count };
       })
-      // An online audition is public once it holds a verified testimony. The
-      // database already hides it until then; this holds even if it did not.
+      // An online audition is public once it holds a verified testimony.
       .filter((a) => !(a.audition_en_ligne && a.testimony_count === 0))
   );
 }
@@ -136,6 +168,29 @@ export function cachedPublishedAuditions(): Promise<AuditionWithCount[]> {
   });
 }
 
+/** /api/auditions's answer, made from one value of the list (held while that value is). */
+let publicList: { from: AuditionWithCount[]; res: Promise<CachedResponse> } | null = null;
+
+/**
+ * /api/auditions's answer: the published auditions with their counts, each as
+ * publicAuditionOf cuts it. Made from the list the map reads, and again only
+ * when that list is pulled again: one pull for both, served stale or refused
+ * as that list is (lib/cache.ts, lib/guards.ts).
+ */
+export async function publicAuditionsResponse(): Promise<CachedResponse> {
+  const all = await cachedPublishedAuditions();
+  if (publicList?.from !== all) {
+    const res = buildResponse(
+      all.map((a) => ({ ...publicAuditionOf(a), testimony_count: a.testimony_count })),
+    );
+    publicList = { from: all, res };
+    res.catch(() => {
+      if (publicList?.res === res) publicList = null;
+    });
+  }
+  return publicList.res;
+}
+
 /**
  * Whether an audition is gone — asked after one of its testimonies was
  * deleted: the database deletes an audition along with its last testimony
@@ -154,18 +209,7 @@ export async function auditionGone(client: Client, auditionId: string): Promise<
 
 // ---- Public detail --------------------------------------------------------
 
-export type PublishedAudition = Audition & {
-  testimonies: Pick<
-    Testimony,
-    | "id"
-    | "person_name"
-    | "person_info"
-    | "content"
-    | "topics"
-    | "verification_status"
-    | "created_at"
-  >[];
-};
+export type PublishedAudition = PublicAuditionDetail;
 
 type DetailTestimony = PublishedAudition["testimonies"][number];
 
@@ -180,9 +224,8 @@ const afterInPanelOrder = (last: DetailTestimony) =>
 
 /**
  * Every testimony of one audition the client may see, read on its own and
- * paged, in the map panel's order. Explicit columns: RLS limits rows, not
- * columns — `*` would leak email addresses and verification tokens (the old
- * app had this bug).
+ * paged, in the map panel's order. Explicit columns: never the email or the
+ * verification token.
  */
 function fetchAuditionTestimonies(client: Client, auditionId: string) {
   return selectAll((last?: DetailTestimony) => {
@@ -212,8 +255,9 @@ export async function withWholeTestimonies<
 }
 
 /**
- * One published audition with its visible testimonies. Explicit testimony
- * columns, as in fetchAuditionTestimonies.
+ * One published audition with the testimonies a visitor may read: of an
+ * online audition only the validated ones, and the audition itself only once
+ * it holds one. Named columns: never its author, the emails or the tokens.
  */
 export async function fetchPublishedAudition(
   client: Client,
@@ -222,14 +266,21 @@ export async function fetchPublishedAudition(
   const { data, error } = await client
     .from("auditions")
     .select(
-      "*, testimonies(id, person_name, person_info, content, topics, verification_status, created_at)",
+      `${PUBLIC_AUDITION_COLUMNS}, testimonies(id, person_name, person_info, content, topics, verification_status, created_at)`,
     )
     .eq("id", id)
     .eq("status", "published")
     .maybeSingle();
   if (error) return { kind: "dbError", message: error.message };
   if (!data) return { kind: "notFound" };
-  return withWholeTestimonies(client, data);
+  const whole = await withWholeTestimonies(client, data);
+  if (whole.kind !== "ok") return whole;
+  const { testimonies, ...audition } = whole.audition;
+  const visible = audition.audition_en_ligne
+    ? testimonies.filter((t) => t.verification_status === "verified")
+    : testimonies;
+  if (audition.audition_en_ligne && visible.length === 0) return { kind: "notFound" };
+  return { kind: "ok", audition: { ...publicAuditionOf(audition), testimonies: visible } };
 }
 
 // ---- Admin list -----------------------------------------------------------
@@ -274,8 +325,8 @@ interface ListLogger {
 }
 
 /**
- * Whatever the caller's RLS lets them see. NOTE: drafts only appear once the
- * audition SELECT policy migration is applied.
+ * Every audition, or only those `owner` created (a plain admin's own: never
+ * an online one), drafts included.
  *
  * Each audition comes with its `area`, for the list's place filter: the same
  * places the Témoignages map files it under — and how precisely it is placed
@@ -289,31 +340,42 @@ export async function fetchAdminAuditions(
   client: Client,
   source: "db" | "geocoder" = mapSource,
   log?: ListLogger,
+  owner?: string,
 ): Promise<{ kind: "ok"; auditions: AdminAudition[] } | DbError> {
   if (source === "db") {
-    const stored = await adminListFromStoredPlaces(client);
+    const stored = await adminListFromStoredPlaces(client, owner);
     if (stored.kind === "ok") return stored;
     log?.warn(
       { err: stored.message },
       "admin list: stored places not readable, the geocoder's areas meanwhile",
     );
   }
-  return adminListFromGeocoder(client);
+  return adminListFromGeocoder(client, owner);
 }
+
+/** The rows `owner` created and may manage (all of them without an owner). */
+const ownedBy = <A extends { created_by: string | null; audition_en_ligne: boolean | null }>(
+  rows: A[],
+  owner: string | undefined,
+): A[] =>
+  owner === undefined ? rows : rows.filter((a) => a.created_by === owner && !a.audition_en_ligne);
 
 async function adminListFromStoredPlaces(
   client: Client,
+  owner: string | undefined,
 ): Promise<{ kind: "ok"; auditions: AdminAudition[] } | DbError> {
   // Newest first, same-day auditions by id (a total order, for the pages).
-  const { data: rows, error } = await selectAll((last?: { date: string; id: string }) => {
+  const { data: read, error } = await selectAll((last?: { date: string; id: string }) => {
     const q = client
       .from("auditions")
       .select(ADMIN_PLACED_COLUMNS)
       .order("date", { ascending: false })
       .order("id");
-    return (last ? q.or(afterByDate(last)) : q).limit(PAGE);
+    const mine = owner === undefined ? q : q.eq("created_by", owner);
+    return (last ? mine.or(afterByDate(last)) : mine).limit(PAGE);
   });
   if (error) return { kind: "dbError", message: error.message };
+  const rows = ownedBy(read, owner);
   let units;
   try {
     units = await readGeoUnits(rows.map((a) => a.place_path));
@@ -335,16 +397,19 @@ async function adminListFromStoredPlaces(
 
 async function adminListFromGeocoder(
   client: Client,
+  owner: string | undefined,
 ): Promise<{ kind: "ok"; auditions: AdminAudition[] } | DbError> {
-  const { data: rows, error } = await selectAll((last?: { date: string; id: string }) => {
+  const { data: read, error } = await selectAll((last?: { date: string; id: string }) => {
     const q = client
       .from("auditions")
       .select(ADMIN_LIST_COLUMNS)
       .order("date", { ascending: false })
       .order("id");
-    return (last ? q.or(afterByDate(last)) : q).limit(PAGE);
+    const mine = owner === undefined ? q : q.eq("created_by", owner);
+    return (last ? mine.or(afterByDate(last)) : mine).limit(PAGE);
   });
   if (error) return { kind: "dbError", message: error.message };
+  const rows = ownedBy(read, owner);
   await loadGeocodeCache();
   // The lieux the geocoder places, as on the map: not an online audition's
   // whose town hall is stored with it.
@@ -395,6 +460,45 @@ async function adminListFromGeocoder(
 }
 
 // ---- Writes ---------------------------------------------------------------
+
+/** What the admin rules (ownership.ts) read of an audition. */
+export interface AuditionForRules {
+  id: string;
+  created_by: string | null;
+  audition_en_ligne: boolean | null;
+}
+
+/** The ids of the auditions `owner` manages (ownership.ts): those they created, never an online one. */
+export async function ownedAuditionIds(
+  client: Client,
+  owner: string,
+): Promise<{ kind: "ok"; ids: Set<string> } | DbError> {
+  const { data, error } = await selectAll((last?: { id: string }) => {
+    const q = client
+      .from("auditions")
+      .select("id")
+      .eq("created_by", owner)
+      .eq("audition_en_ligne", false)
+      .order("id");
+    return (last ? q.gt("id", last.id) : q).limit(PAGE);
+  });
+  if (error) return { kind: "dbError", message: error.message };
+  return { kind: "ok", ids: new Set(data.map((a) => a.id)) };
+}
+
+/** The audition the rules judge, null when there is none. */
+export async function auditionForRules(
+  client: Client,
+  id: string,
+): Promise<{ kind: "ok"; audition: AuditionForRules | null } | DbError> {
+  const { data, error } = await client
+    .from("auditions")
+    .select("id, created_by, audition_en_ligne")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) return { kind: "dbError", message: error.message };
+  return { kind: "ok", audition: data };
+}
 
 /** How long a write waits for its lieu to be placed before it is stored without (the job places it). */
 const PLACE_BUDGET_MS = 3000;
@@ -492,30 +596,97 @@ export interface NewTestimony {
   consent_certified_at: string;
 }
 
+/** A testimony as a creation answers it: never its email or its verification token. */
+export type CreatedTestimony = Pick<
+  NewTestimony,
+  | "id"
+  | "audition_id"
+  | "person_name"
+  | "person_info"
+  | "content"
+  | "topics"
+  | "verification_status"
+  | "created_by"
+>;
+
+/** A creation's testimony, cut down to what its answer carries. */
+export function createdTestimonyOf(t: NewTestimony): CreatedTestimony {
+  return {
+    id: t.id,
+    audition_id: t.audition_id,
+    person_name: t.person_name,
+    person_info: t.person_info,
+    content: t.content,
+    topics: t.topics,
+    verification_status: t.verification_status,
+    created_by: t.created_by,
+  };
+}
+
+/** How many of a creation's verification emails left, and how many did not. */
+export type EmailCounts = Pick<SendReport, "success" | "sent" | "failed">;
+
 export type CreateAuditionResult =
   | {
       kind: "ok";
       audition: NewAudition;
-      testimonies: NewTestimony[];
-      emailReport: SendReport | null;
+      testimonies: CreatedTestimony[];
+      emailReport: EmailCounts | null;
     }
+  /** The id asked for is taken: the same creation, sent before. */
+  | { kind: "duplicate" }
   | DbError;
+
+/** The database refused a row because its id is taken. */
+const takenId = (error: { code?: string } | null) => error?.code === "23505";
+
+/**
+ * Says which testimonies' verification email the provider accepted: the
+ * admin list offers to send the others again. Only where the row still holds
+ * the link that was sent (`token`): a testimony whose address changed
+ * meanwhile has a new link, which waits for its own email.
+ */
+export async function markVerificationEmailed(
+  client: Client,
+  log: FastifyBaseLogger,
+  sent: { id: string; token: string }[],
+): Promise<void> {
+  const at = new Date().toISOString();
+  for (let i = 0; i < sent.length; i += 100) {
+    const some = sent.slice(i, i + 100);
+    // Each token is one row's own: a row matches only with the link it was sent.
+    const { error } = await client
+      .from("testimonies")
+      .update({ verification_emailed_at: at })
+      .in(
+        "id",
+        some.map((s) => s.id),
+      )
+      .in(
+        "verification_token",
+        some.map((s) => s.token),
+      )
+      .eq("verification_status", "pending");
+    if (error) log.warn({ err: error }, "verification email times not stored");
+  }
+}
 
 /**
  * Create an audition with optional inline testimonies; testimonies with an
- * email get a verification token and a batch verification email.
- * The id is generated server-side so no RLS-filtered readback is needed
- * (drafts are not SELECT-visible until the policy migration is applied).
+ * email get a verification token and a batch verification email. The
+ * audition takes `id` when given (from the creation's Idempotency-Key): a second
+ * creation with it answers "duplicate" and writes nothing.
  */
 export async function createAudition(
   client: Client,
   log: FastifyBaseLogger,
   actorId: string,
   input: CreateAuditionInput,
+  id: string = randomUUID(),
 ): Promise<CreateAuditionResult> {
   const { testimonies } = input;
 
-  const auditionId = randomUUID();
+  const auditionId = id;
   const audition: NewAudition = {
     id: auditionId,
     title: sanitizeText(input.title),
@@ -538,9 +709,10 @@ export async function createAudition(
     logPlaceRefused(log, refused, error, placement);
     ({ error } = await client.from("auditions").insert(audition));
   }
+  if (takenId(error)) return { kind: "duplicate" };
   if (error) return { kind: "dbError", message: error.message };
 
-  let emailReport: SendReport | null = null;
+  let emailReport: EmailCounts | null = null;
 
   const valid = testimonies.filter((t) => t.person_name && t.content);
   // One certification covers them all: createAuditionSchema requires it with
@@ -569,13 +741,20 @@ export async function createAudition(
 
   const { error: terr } =
     rows.length > 0 ? await client.from("testimonies").insert(rows) : { error: null };
+  // Not kept without its testimonies: sent again with the same key, the
+  // creation makes the whole audition.
+  const { error: derr } = terr
+    ? await client.from("auditions").delete().eq("id", auditionId)
+    : { error: null };
+  if (derr) log.error({ err: derr, audition: auditionId }, "audition without its testimonies kept");
   // Once everything is written and placed — not after the audition alone,
   // which only opened a window where it was public with no testimonies. (A
   // read in flight across this write is not stored: lib/cache.ts.)
   invalidatePublicCaches();
+  if (terr && !derr) return { kind: "dbError", message: terr.message };
   nudgePlacementJob();
-  // Logged before the early return below: the audition exists by now whether
-  // or not its testimonies went in.
+  // Logged before the early return below: the audition exists by now, with
+  // its testimonies or (not removed) without them.
   await logAudit(client, log, {
     actorId,
     action: "audition_created",
@@ -591,38 +770,44 @@ export async function createAudition(
   });
   if (terr) return { kind: "dbError", message: terr.message };
 
-  if (rows.length > 0) {
-    // Batch verification emails (best-effort: failures don't undo creation).
-    const recipients: VerificationRecipient[] = rows
-      .filter((r) => r.email && r.verification_token)
-      .map((r) => ({
-        email: r.email as string,
-        personName: r.person_name,
-        verificationToken: r.verification_token as string,
-      }));
-
-    if (recipients.length > 0) {
-      try {
-        emailReport = await sendVerificationEmails(
-          recipients,
-          audition.location,
-          frDate(audition.date),
-        );
-      } catch (e) {
-        log.warn({ err: e }, "verification emails failed");
-        emailReport = { success: false, sent: 0, failed: recipients.length, results: [] };
-      }
+  // Batch verification emails (best-effort: failures don't undo creation;
+  // each testimony whose email left is marked so, the others are offered
+  // again in the admin list). The report's results are its recipients', in
+  // their order.
+  const mailed = rows.filter(
+    (r): r is NewTestimony & { email: string; verification_token: string } =>
+      r.email !== null && r.verification_token !== null,
+  );
+  if (mailed.length > 0) {
+    let report: SendReport;
+    try {
+      report = await sendVerificationEmails(
+        mailed.map((r): VerificationRecipient => ({
+          email: r.email,
+          personName: r.person_name,
+          verificationToken: r.verification_token,
+        })),
+        audition.location,
+        frDate(audition.date),
+      );
+    } catch (e) {
+      log.warn({ err: e }, "verification emails failed");
+      report = { success: false, sent: 0, failed: mailed.length, results: [] };
     }
+    await markVerificationEmailed(
+      client,
+      log,
+      mailed
+        .filter((_, i) => report.results[i]?.success === true)
+        .map((r) => ({ id: r.id, token: r.verification_token })),
+    );
+    emailReport = { success: report.success, sent: report.sent, failed: report.failed };
   }
 
-  return { kind: "ok", audition, testimonies: rows, emailReport };
+  return { kind: "ok", audition, testimonies: rows.map(createdTestimonyOf), emailReport };
 }
 
-/**
- * Update an audition. No RLS readback: a published->draft transition makes
- * the row invisible to SELECT until the policy migration is applied, which
- * would otherwise turn a successful update into a phantom 404.
- */
+/** Update an audition (the route decided the caller may). */
 export async function updateAudition(
   client: Client,
   log: FastifyBaseLogger,
@@ -632,8 +817,7 @@ export async function updateAudition(
 ): Promise<{ kind: "ok" } | { kind: "needsAddress" } | DbError> {
   // What the audition held: for the audit entry, to tell which fields the
   // save really changed (the form sends them all every time), and for its
-  // place. Best effort: a draft is not readable until the policy migration
-  // is applied, and the update below does not depend on it. Every column
+  // place. Best effort: the update below does not depend on it. Every column
   // there is: a database without the place columns yet reads all the same.
   const { data: before } = await client.from("auditions").select("*").eq("id", id).maybeSingle();
 
@@ -727,6 +911,26 @@ export async function updateAudition(
   return { kind: "ok" };
 }
 
+/**
+ * Before a moderator removes testimonies sent from the online form: their
+ * addresses' rows of the weekly limit are kept (held), so that the address
+ * keeps its week instead of sending again at once. Only a witness's own
+ * withdrawal frees it. A testimony typed in by a volunteer has no such row.
+ */
+export async function holdOnlineSubmissions(
+  client: Client,
+  testimonyIds: string[],
+): Promise<{ kind: "ok" } | DbError> {
+  for (let i = 0; i < testimonyIds.length; i += 100) {
+    const { error } = await client
+      .from("online_testimony_submissions")
+      .update({ held: true })
+      .in("testimony_id", testimonyIds.slice(i, i + 100));
+    if (error) return { kind: "dbError", message: error.message };
+  }
+  return { kind: "ok" };
+}
+
 /** Delete an audition: its testimonies first, as the old app does, then itself. */
 export async function deleteAudition(
   client: Client,
@@ -737,9 +941,23 @@ export async function deleteAudition(
   // For the audit entry only: what is about to disappear (best effort).
   const { data: before } = await client
     .from("auditions")
-    .select("title, date, location")
+    .select("title, date, location, audition_en_ligne")
     .eq("id", id)
     .maybeSingle();
+
+  // An online audition's testimonies came from the form: their addresses keep their week.
+  if (before?.audition_en_ligne) {
+    const { data: sent, error: rerr } = await selectAll((last?: { id: string }) => {
+      const q = client.from("testimonies").select("id").eq("audition_id", id).order("id");
+      return (last ? q.gt("id", last.id) : q).limit(PAGE);
+    });
+    if (rerr) return { kind: "dbError", message: rerr.message };
+    const held = await holdOnlineSubmissions(
+      client,
+      sent.map((t) => t.id),
+    );
+    if (held.kind !== "ok") return held;
+  }
 
   // Its testimonies first — `count`: how many really went, for the audit entry.
   const { error: terr, count: deletedTestimonies } = await client
