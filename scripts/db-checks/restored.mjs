@@ -17,8 +17,14 @@
 //   triggers.json (the dump leaves schema auth out);
 // - the migration history is migrations.txt's (docs/backups.md says how to write
 //   it for a backup that lacks it);
-// - the public roles do not reach GraphQL, once the migration that closes it is listed;
+// - the public roles (anon, authenticated) do not reach GraphQL, once the
+//   migration that closes it is listed, and hold nothing outside the dump's
+//   schemas: see accessQuery;
 // - every table of data.sql holds as many rows as data.sql.
+//
+// `--without auth.flow_state data.sql` prints the data dump without that table,
+// `--without auth.users.phone data.sql` without that column, for a new project
+// whose auth or storage schema is in another version (docs/backups.md, step 6).
 //
 // Plain JavaScript, nothing installed, like triggerList.mjs.
 
@@ -31,6 +37,65 @@ const ROW_SCHEMAS = ["auth", "public", "storage"];
 const LISTED = 50;
 /** 20261127100700_graphql_closed.sql: a backup from before it may have GraphQL on. */
 const GRAPHQL_CLOSED = "20261127100700";
+
+/** The tables of accounts and sessions: Auth turns row level security on for them. */
+const AUTH_TABLES = [
+  "audit_log_entries",
+  "flow_state",
+  "identities",
+  "mfa_amr_claims",
+  "mfa_challenges",
+  "mfa_factors",
+  "one_time_tokens",
+  "refresh_tokens",
+  "sessions",
+  "users",
+];
+
+/**
+ * What the public roles hold outside the schemas of the dump, a line each, and
+ * none in a Supabase project: role attributes and memberships, privileges on
+ * the tables of auth and on the migration history, policies on auth and
+ * storage, row level security off on AUTH_TABLES, PostgREST's settings stored
+ * in the database. Catalog only.
+ */
+const accessQuery = `
+  select format('role %s is a superuser, bypasses row level security or creates roles', rolname) as line
+    from pg_roles where rolname in ('anon', 'authenticated') and (rolsuper or rolbypassrls or rolcreaterole)
+  union all
+  select format('role %s is a member of %s', m.rolname, r.rolname)
+    from pg_auth_members a join pg_roles m on m.oid = a.member join pg_roles r on r.oid = a.roleid
+   where m.rolname in ('anon', 'authenticated')
+  union all
+  select format('setting %s is stored for %s', split_part(setting, '=', 1), coalesce('role ' || r.rolname, 'every role'))
+    from pg_db_role_setting s cross join lateral unnest(s.setconfig) setting
+    left join pg_roles r on r.oid = s.setrole
+   where setting like 'pgrst.%'
+  union all
+  select format('policy %I on %I.%I', p.polname, n.nspname, c.relname)
+    from pg_policy p join pg_class c on c.oid = p.polrelid join pg_namespace n on n.oid = c.relnamespace
+   where n.nspname in ('auth', 'storage')
+  union all
+  select format('row level security is off on auth.%I', c.relname)
+    from pg_class c join pg_namespace n on n.oid = c.relnamespace
+   where n.nspname = 'auth' and c.relkind in ('r', 'p') and not c.relrowsecurity
+     and c.relname = any (array['${AUTH_TABLES.join("', '")}'])
+  union all
+  select format('role %s holds privileges on %I.%I', role, n.nspname, c.relname)
+    from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    cross join unnest(array['anon', 'authenticated']) role
+   where n.nspname in ('auth', 'supabase_migrations') and to_regrole(role) is not null
+     and case when c.relkind = 'S' then has_sequence_privilege(role, c.oid, 'USAGE, SELECT, UPDATE')
+         when c.relkind in ('r', 'p', 'v', 'm', 'f') then
+           has_table_privilege(role, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+           or has_any_column_privilege(role, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+         else false end
+  union all
+  select format('role %s holds %s on schema %I', role, privilege, n.nspname)
+    from (values ('auth', 'CREATE'), ('supabase_migrations', 'USAGE'), ('supabase_migrations', 'CREATE')) w (schema, privilege)
+    join pg_namespace n on n.nspname = w.schema
+    cross join unnest(array['anon', 'authenticated']) role
+   where to_regrole(role) is not null and has_schema_privilege(role, n.oid, privilege)`;
 
 /** One text out of a query over a table that may not exist (read by name). */
 const text = (query) =>
@@ -49,6 +114,7 @@ select pg_catalog.jsonb_build_object(
     and pg_catalog.to_regnamespace('graphql_public') is not null
     and (pg_catalog.has_schema_privilege('anon', pg_catalog.to_regnamespace('graphql_public'), 'USAGE')
          or pg_catalog.has_schema_privilege('authenticated', pg_catalog.to_regnamespace('graphql_public'), 'USAGE')),
+  'access', (select coalesce(pg_catalog.jsonb_agg(line order by line), '[]'::jsonb) from (${accessQuery}) found),
   'rows', (
     select coalesce(pg_catalog.jsonb_object_agg(n.nspname || '.' || c.relname,
              (${text("pg_catalog.format('select count(*) as c from %I.%I', n.nspname, c.relname)")})::bigint), '{}'::jsonb)
@@ -137,6 +203,57 @@ export function compareRows(dumped, found) {
   return errors;
 }
 
+/** The accounts: their rows are never left out. */
+const ACCOUNTS = ["auth.users", "auth.identities", "auth.mfa_factors"];
+
+/**
+ * A data dump without a table of auth or storage ("auth.flow_state"), or
+ * without one of its columns ("auth.users.phone"). Throws when the dump does
+ * not hold it, or when it holds the accounts.
+ */
+export function withoutFromDump(data, name) {
+  const [schema, table, column, ...more] = name.split(".");
+  if (!table || more.length || !["auth", "storage"].includes(schema)) {
+    throw new Error(`${name}: a table of auth or storage, or a column of one (auth.users.phone)`);
+  }
+  if (!column && ACCOUNTS.includes(name)) {
+    throw new Error(`${name} holds the accounts: only a column of it may be left out`);
+  }
+  const start = `COPY "${schema}"."${table}" (`;
+  const out = [];
+  let at = null; // the column's place in the table's rows, -1 for the whole table
+  let held = false;
+  for (const l of data.split("\n")) {
+    if (at === null && l.startsWith(start)) {
+      held = true;
+      const columns = l.slice(start.length, l.lastIndexOf(") FROM stdin;")).split(", ");
+      at = column ? columns.indexOf(`"${column}"`) : -1;
+      if (column && (at < 0 || columns.length === 1)) {
+        throw new Error(`${name}: not a column of ${schema}.${table} that may be left out`);
+      }
+      if (column) {
+        out.push(`${start}${columns.filter((_, i) => i !== at).join(", ")}) FROM stdin;`);
+      }
+    } else if (at === null) out.push(l);
+    else {
+      const end = l === "\\.";
+      if (column) {
+        out.push(
+          end
+            ? l
+            : l
+                .split("\t")
+                .filter((_, i) => i !== at)
+                .join("\t"),
+        );
+      }
+      if (end) at = null;
+    }
+  }
+  if (!held) throw new Error(`${name}: the dump holds no such table`);
+  return out.join("\n");
+}
+
 /** The restored history against the backup's list. */
 export function compareMigrations(found, listed) {
   if (!found || found.length === 0) return ["no migration history in the restored database"];
@@ -161,7 +278,7 @@ export function checkRestored(dir, log = console) {
     if (second === undefined || more.length) throw new Error("restored.json is not two lines");
     catalog = parseCatalog(first);
     rest = JSON.parse(second);
-    if (typeof rest?.graphql !== "boolean" || !rest.rows) {
+    if (typeof rest?.graphql !== "boolean" || !rest.rows || !Array.isArray(rest.access)) {
       throw new Error("restored.json is not the output of the query");
     }
     listed = read("migrations.txt").split("\n").filter(Boolean);
@@ -190,13 +307,16 @@ export function checkRestored(dir, log = console) {
     ...(rest.graphql && listed.includes(GRAPHQL_CLOSED)
       ? ["GraphQL is open to the public roles (extension pg_graphql)"]
       : []),
+    ...rest.access,
     ...compareRows(dumpedRows(data), rest.rows),
     ...schemas.errors,
   ];
 
   for (const e of schemas.extensions) log.log(`Extension ${e}`);
   if (errors.length === 0) {
-    log.log("The restored database is the backup's: schema, grants, triggers, history, rows.");
+    log.log(
+      "The restored database is the backup's: schema, grants, triggers, public roles, history, rows.",
+    );
     return 0;
   }
   for (const e of errors.slice(0, LISTED)) log.error(`✗ ${e}`);
@@ -211,8 +331,20 @@ export function main(args, log = console, write = process.stdout) {
     write.write(restoredQuery());
     return 0;
   }
+  if (args.length === 3 && args[0] === "--without") {
+    try {
+      write.write(withoutFromDump(readFileSync(args[2], "utf8"), args[1]));
+      return 0;
+    } catch (e) {
+      log.error(e.message);
+      return 1;
+    }
+  }
   if (args.length === 1 && !args[0].startsWith("-")) return checkRestored(args[0], log);
-  log.error("Usage: node scripts/db-checks/restored.mjs --query | <directory of the backup>");
+  log.error(
+    "Usage: node scripts/db-checks/restored.mjs --query | <directory of the backup> |" +
+      " --without <schema.table[.column]> <data dump>",
+  );
   return 2;
 }
 

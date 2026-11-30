@@ -11,6 +11,7 @@ import {
   main,
   restoredQuery,
   statements,
+  withoutFromDump,
 } from "./restored.mjs";
 import { readTriggerList } from "./triggerList.mjs";
 
@@ -63,6 +64,7 @@ const found = (over: { rest?: object; triggers?: object[] } = {}) =>
     {
       migrations: MIGRATIONS,
       graphql: false,
+      access: [],
       rows: { "public.testimonies": 2, "auth.users": 0 },
       ...over.rest,
     },
@@ -164,6 +166,7 @@ test("a trigger, the history, GraphQL and the rows are the backup's", () => {
     [{ migrations: older }, new RegExp(`migration ${gone}: in the backup's`)],
     [{ migrations: [...MIGRATIONS, "20990101000000"] }, /migration 20990101000000: not in/],
     [{ graphql: true }, /GraphQL is open/],
+    [{ access: ["policy x on auth.users"] }, /policy x on auth\.users/],
     [
       { rows: { "public.testimonies": 1, "auth.users": 0 } },
       /public\.testimonies: 1, the backup 2/,
@@ -196,6 +199,63 @@ test("rows are counted per table of the data dump", () => {
   assert.deepEqual(compareRows(dumpedRows(DATA), { "public.testimonies": 2, "auth.users": 0 }), []);
 });
 
+// As pg_dump writes rows: a tab separates, one inside a value is \\t.
+const AUTH_DATA = `COPY "public"."testimonies" ("id") FROM stdin;
+a
+\\.
+
+COPY "auth"."flow_state" ("id", "code") FROM stdin;
+1\tx
+\\.
+
+COPY "auth"."users" ("id", "email", "note") FROM stdin;
+1\ta@example.org\tb\\tc
+2\tb@example.org\t\\N
+\\.
+
+SELECT pg_catalog.setval('"auth"."refresh_tokens_id_seq"', 1, true);
+`;
+
+test("a table or a column of auth or storage is left out of a data dump, the rest unchanged", () => {
+  const noTable = withoutFromDump(AUTH_DATA, "auth.flow_state");
+  assert.equal(noTable, AUTH_DATA.replace(/COPY "auth"."flow_state"[^]*?\n\\\.\n/, ""));
+  assert.deepEqual([...dumpedRows(noTable).keys()], ["public.testimonies", "auth.users"]);
+  assert.equal(
+    withoutFromDump(AUTH_DATA, "auth.users.email"),
+    AUTH_DATA.replace(', "email"', "").replace(/\t[ab]@example\.org/g, ""),
+  );
+  assert.equal(
+    withoutFromDump(AUTH_DATA, "auth.users.note"),
+    AUTH_DATA.replace(', "note"', "").replace("\tb\\tc", "").replace("\t\\N", ""),
+  );
+});
+
+test("the accounts and the site's tables are never left out, and a name the dump lacks is refused", () => {
+  for (const name of [
+    "auth.users",
+    "auth.identities",
+    "auth.mfa_factors",
+    "public.testimonies",
+    "auth.nothing",
+    "auth.users.nothing",
+    "auth",
+    "auth.users.email.more",
+  ]) {
+    assert.throws(() => withoutFromDump(AUTH_DATA, name), new RegExp(name.replaceAll(".", "\\.")));
+  }
+  const dir = mkdtempSync(join(tmpdir(), "restored-"));
+  const file = join(dir, "data.sql");
+  writeFileSync(file, AUTH_DATA);
+  let printed = "";
+  const write = { write: (s: string) => (printed += s) };
+  const log = { log: () => {}, error: () => {} };
+  assert.equal(main(["--without", "auth.users", file], log, write), 1);
+  assert.equal(printed, "");
+  assert.equal(main(["--without", "auth.flow_state", file], log, write), 0);
+  assert.equal(printed, withoutFromDump(AUTH_DATA, "auth.flow_state"));
+  rmSync(dir, { recursive: true });
+});
+
 test("a missing, empty or foreign file compares nothing, and fails", () => {
   const broken: Record<string, string | null>[] = [
     { "restored-schema.sql": null },
@@ -207,6 +267,7 @@ test("a missing, empty or foreign file compares nothing, and fails", () => {
     { "restored.json": found().split("\n")[0] },
     { "restored.json": "{}\n{}" },
     { "restored.json": found() + "\n{}" },
+    { "restored.json": found({ rest: { access: undefined } }) },
   ];
   for (const files of broken) {
     const { code, out } = run(files);

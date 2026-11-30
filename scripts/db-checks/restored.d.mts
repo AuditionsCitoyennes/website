@@ -15,6 +15,8 @@ export function dumpedRows(data: string): Map<string, number>;
 
 export function compareRows(dumped: Map<string, number>, found: Record<string, number>): string[];
 
+export function withoutFromDump(data: string, name: string): string;
+
 export function compareMigrations(found: string[] | null, listed: string[]): string[];
 
 export function checkRestored(dir: string, log?: Pick<Console, "log" | "error">): number;
