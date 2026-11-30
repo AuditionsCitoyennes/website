@@ -16,9 +16,9 @@ import {
   type PublicAuditionDetail,
   type UpdateAuditionInput,
 } from "@ac/shared";
-import { hasServiceRole, mapSource } from "../../config";
+import { mapSource } from "../../config";
 import { buildResponse, type CachedResponse } from "../../lib/cache";
-import { adminClient, publicClient } from "../../lib/supabase";
+import { adminClient } from "../../lib/supabase";
 import { PAGE, quoted, selectAll } from "../../lib/paging";
 import { guardPublishedAuditions } from "../../lib/guards";
 import {
@@ -59,10 +59,10 @@ export { onlinePlaceOf, placeKeyOf };
 
 /**
  * The client of the public reads: the service role, the visibility rules
- * restated in each read (the public key's policies say the same); the public
- * key itself without the service key (a developer's setup).
+ * restated in each read. Without the service key (a developer's setup), that
+ * client holds the public key, whose policies say the same until the cutover.
  */
-export const publicReader = (): Client => (hasServiceRole ? adminClient : publicClient);
+export const publicReader = (): Client => adminClient;
 
 /** What the public reads send of an audition (PublicAudition), as a select. */
 export const PUBLIC_AUDITION_COLUMNS =

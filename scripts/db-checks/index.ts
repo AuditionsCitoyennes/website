@@ -4,13 +4,14 @@
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres npm run db:check
 //   PSQL="docker exec -i supabase_db_<project_id> psql -U postgres -d postgres" npm run db:check
 //
-//   npm run db:check -- grants parity      only some of them (grants, triggers, access, oldApp, oldAppLimits, rpcs, parity, writes, places, paths, seed, backfill)
+//   npm run db:check -- grants parity      only some of them (grants, triggers, access, oldApp, oldAppLimits, rpcs, parity, writes, places, paths, seed, backfill, cutover)
 //   npm run db:check -- --allowlist        print allowlist.json as the database stands
 //
 // Local databases only (psql.ts). Every write happens in a rolled-back transaction.
 
 import { checkAccess } from "./access";
 import { checkBackfill } from "./backfill";
+import { checkCutover } from "./cutover";
 import { checkGrants, currentAllowlist } from "./grants";
 import { checkOldApp, checkOldAppLimits } from "./oldApp";
 import { checkParity } from "./parity";
@@ -56,6 +57,10 @@ const CHECKS: Record<string, { title: string; run: () => string[] }> = {
   backfill: {
     title: "The reviewed backfill places the listed rows only, once",
     run: checkBackfill,
+  },
+  cutover: {
+    title: "The cutover file leaves the data to the service role, and its undo restores the rest",
+    run: checkCutover,
   },
 };
 
