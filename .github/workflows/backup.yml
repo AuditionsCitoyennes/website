@@ -1,9 +1,10 @@
 name: Backup
 
 # Every night: production's database (roles, schema, data) dumped as Supabase
-# documents it, encrypted with age to a public key whose private half only the
-# owners hold, and uploaded to Scaleway Object Storage in Paris. The Supabase
-# Free plan keeps no backup of its own.
+# documents it, with the list of the migrations applied to it, encrypted with
+# age to a public key whose private half only the owners hold, and uploaded to
+# Scaleway Object Storage in Paris. The Supabase Free plan keeps no backup of
+# its own.
 #
 # Secrets, read from the environment `production-backup` (GitHub → Settings →
 # Environments: the branches allowed to use it are set there): PROD_DB_URL
@@ -116,6 +117,30 @@ jobs:
           done
           echo "The dump holds auditions and testimonies."
 
+      # The versions of the migrations applied, one per line: the dump leaves
+      # the history out, and a restore applies exactly these (docs/backups.md).
+      # A failure here costs no backup: the last step reports it.
+      - name: List the migrations applied
+        id: migrations
+        continue-on-error: true
+        env:
+          DB_URL: ${{ secrets.PROD_DB_URL }}
+        run: |
+          for attempt in 1 2 3; do
+            timeout 60 psql "$DB_URL" -X -q -A -t -v ON_ERROR_STOP=1 -o migrations.txt \
+              -c "select version from supabase_migrations.schema_migrations order by version" && break
+            if [ "$attempt" -eq 3 ]; then
+              echo "::warning::the migration history could not be read: this backup does not list it"
+              exit 1
+            fi
+            sleep $((attempt * 30))
+          done
+          if ! grep -q '^[0-9]' migrations.txt; then
+            echo "::warning::the migration history is empty: this backup does not list it"
+            exit 1
+          fi
+          mv migrations.txt backup/
+
       - name: Encrypt
         env:
           RECIPIENT: ${{ vars.BACKUP_AGE_RECIPIENT }}
@@ -151,7 +176,7 @@ jobs:
           curl -sS --fail --retry 3 --max-time 15 -o /dev/null --config - <<<"url = \"$PING_URL\"" ||
             echo "::warning::the backup is uploaded, but the monitor could not be told"
 
-      # Last, once the backup is uploaded and the monitor told: the schema
+      # Then, once the backup is uploaded and the monitor told: the schema
       # check, three steps whose failure is the check's, the night's backup
       # standing. The triggers on the tables of schemas auth and public must be
       # the ones the migrations create, as scripts/db-checks/triggers.json lists
@@ -205,3 +230,9 @@ jobs:
       - name: "Schema check: the triggers on auth and public tables are the migrations' own"
         working-directory: ${{ runner.temp }}/schema-check
         run: node scripts/db-checks/triggerList.mjs found.json
+
+      - name: The backup lists the migrations applied
+        if: ${{ !cancelled() && steps.migrations.outcome == 'failure' }}
+        run: |
+          echo "::error::this backup holds no migrations.txt: see the step List the migrations applied"
+          exit 1
