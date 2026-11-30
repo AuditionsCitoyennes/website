@@ -4,7 +4,10 @@
 // trusted for nothing but its verification tokens: each one is looked up
 // among pending testimonies, and the address, the name, the audition and the
 // link all come from the database and from this function. A token that
-// matches no pending testimony sends nothing.
+// matches no pending testimony sends nothing, and a link emailed less than a
+// minute ago is not sent again: each testimony sent is stamped
+// (verification_emailed_at) as it is claimed, so calls at the same time send
+// it once.
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.1";
 import { Resend } from "npm:resend@2.0.0";
@@ -16,6 +19,8 @@ const DRY_RUN = Deno.env.get("EMAIL_DRY_RUN") === "1";
 // The old site sends at most one audition's witnesses at a time.
 const MAX_TOKENS = 100;
 const TOKEN = /^[A-Za-z0-9-]{8,64}$/;
+// The least time between two emails of one testimony.
+const RESEND_AFTER_MS = 60_000;
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -23,10 +28,10 @@ const corsHeaders = {
     "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
 
-function json(body: unknown, status = 200): Response {
+function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "Content-Type": "application/json", ...corsHeaders },
+    headers: { "Content-Type": "application/json", ...corsHeaders, ...headers },
   });
 }
 
@@ -68,6 +73,9 @@ function requestedTokens(body: unknown): string[] {
 }
 
 interface PendingTestimony {
+  id: string;
+  verification_emailed_at: string | null;
+  verification_issued_at: string | null;
   email: string;
   person_name: string;
   verification_token: string;
@@ -178,7 +186,7 @@ const handler = async (req: Request): Promise<Response> => {
     });
     const { data, error } = await db
       .from("testimonies")
-      .select("email, person_name, verification_token, auditions(location, date, audition_en_ligne)")
+      .select("id, verification_emailed_at, verification_issued_at, email, person_name, verification_token, auditions(location, date, audition_en_ligne)")
       .in("verification_token", tokens)
       .eq("verification_status", "pending")
       .not("email", "is", null);
@@ -188,7 +196,46 @@ const handler = async (req: Request): Promise<Response> => {
       return json({ error: "No pending testimony for these tokens" }, 404);
     }
 
-    const emails = rows.map((r) => {
+    // Each testimony is claimed by stamping it, on the condition that its
+    // stamp is still the one read (a call at the same time claims it first).
+    // A link that was already emailed less than a minute ago is not claimed;
+    // a link issued since the last email (an admin's correction) is.
+    const now = new Date();
+    const stamp = now.toISOString();
+    const due: PendingTestimony[] = [];
+    for (const r of rows) {
+      const sentAt = r.verification_emailed_at ? Date.parse(r.verification_emailed_at) : null;
+      const issuedAt = r.verification_issued_at ? Date.parse(r.verification_issued_at) : null;
+      const thisLinkSent = sentAt !== null && (issuedAt === null || sentAt >= issuedAt);
+      if (thisLinkSent && sentAt > now.getTime() - RESEND_AFTER_MS) continue;
+      const claim = db
+        .from("testimonies")
+        .update({ verification_emailed_at: stamp })
+        .eq("id", r.id)
+        .eq("verification_token", r.verification_token)
+        .eq("verification_status", "pending");
+      const { data: claimed, error: claimError } = await (r.verification_emailed_at === null
+        ? claim.is("verification_emailed_at", null)
+        : claim.eq("verification_emailed_at", r.verification_emailed_at)
+      ).select("id");
+      if (claimError) throw new Error(claimError.message);
+      if ((claimed ?? []).length > 0) due.push(r);
+    }
+    if (due.length === 0) {
+      return json({ error: "Email already sent less than a minute ago" }, 429, { "Retry-After": "60" });
+    }
+    // A send that fails gives each claimed row its earlier stamp back.
+    const unclaim = async () => {
+      for (const r of due) {
+        await db
+          .from("testimonies")
+          .update({ verification_emailed_at: r.verification_emailed_at })
+          .eq("id", r.id)
+          .eq("verification_emailed_at", stamp);
+      }
+    };
+
+    const emails = due.map((r) => {
       const a = r.auditions!;
       const auditionDate = formatDate(a.date, a.audition_en_ligne);
       const verificationUrl = `${SITE_URL}/verifier/${encodeURIComponent(r.verification_token)}`;
@@ -212,13 +259,19 @@ const handler = async (req: Request): Promise<Response> => {
     }
 
     const resend = new Resend(Deno.env.get("RESEND_API_KEY"));
-    const { error: sendError } = await resend.batch.send(emails);
+    let sendError: unknown;
+    try {
+      ({ error: sendError } = await resend.batch.send(emails));
+    } catch (e) {
+      sendError = e instanceof Error ? e.message : String(e);
+    }
     if (sendError) {
       console.error("Resend refused the batch:", sendError);
+      await unclaim();
       return json({ success: false, sent: 0, failed: emails.length, error: "Email not sent" }, 502);
     }
     console.log(`Sent ${emails.length} verification email(s)`);
-    return json({ success: true, sent: emails.length, failed: 0 });
+    return json({ success: true, sent: emails.length, failed: 0, skipped: rows.length - due.length });
   } catch (error) {
     console.error("Error in send-verification-email function:", error);
     return json({ error: "Internal error" }, 500);

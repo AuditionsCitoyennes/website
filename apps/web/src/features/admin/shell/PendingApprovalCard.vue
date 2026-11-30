@@ -1,9 +1,22 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import { useRouter } from "vue-router";
 import { useAuthStore } from "@/features/auth";
+import { signsInWithPassword } from "../registrations/signInMethods";
 
 const router = useRouter();
 const auth = useAuthStore();
+
+// An account that signs in with a password chooses a new one once approved
+// (the approval email holds the link); a Google account's address is the one
+// Google gave, which the site did not check itself.
+const providers = computed<string[]>(() => {
+  const list: unknown = auth.user?.app_metadata?.providers;
+  return Array.isArray(list) ? list.filter((p): p is string => typeof p === "string") : [];
+});
+const googleOnly = computed(
+  () => providers.value.includes("google") && !signsInWithPassword(providers.value),
+);
 
 async function handleSignOut() {
   await auth.signOut();
@@ -46,9 +59,13 @@ async function handleSignOut() {
             <polyline points="20 6 9 17 4 12" />
           </svg>
         </span>
-        <div>
+        <div v-if="!googleOnly">
           <p class="step-label done">Email vérifié</p>
           <p class="step-desc">Votre adresse email a été confirmée</p>
+        </div>
+        <div v-else>
+          <p class="step-label done">Compte Google</p>
+          <p class="step-desc">Votre adresse est celle de votre compte Google</p>
         </div>
       </div>
 
@@ -92,7 +109,11 @@ async function handleSignOut() {
         </span>
         <div>
           <p class="step-label">Notification par email</p>
-          <p class="step-desc">Vous recevrez un email dès que votre compte sera validé</p>
+          <p v-if="!googleOnly" class="step-desc">
+            Vous recevrez un email dès que votre compte sera validé, avec un lien pour choisir votre
+            mot de passe : vous serez alors déconnecté(e) et vous vous reconnecterez avec celui-ci
+          </p>
+          <p v-else class="step-desc">Vous recevrez un email dès que votre compte sera validé</p>
         </div>
       </div>
     </div>
