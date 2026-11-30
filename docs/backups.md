@@ -89,8 +89,9 @@ On your machine, in one terminal, at the root of an up-to-date checkout of
 - Docker, and `npm run db:start` done: the commands use the `psql` and
   `pg_dump` 17 of the local stack's container;
 - [age](https://age-encryption.org) and its private key, Node.js, and the
-  Supabase CLI in backup.yml's version (`supabase --version`: 2.75.0). Another
-  version may word a dump differently, which step 7 would name as differences.
+  Supabase CLI in backup.yml's version (`supabase --version`: 2.75.0), which
+  stays on the release page backup.yml downloads it from. Another version may
+  word a dump differently, which step 7 would name as differences.
 
 Paste each block whole, and go on only if it printed no error and says what the
 step announces. **When a step fails or the check is red, stop**: the database is
@@ -179,7 +180,8 @@ is not up to date, or the list is wrong. Correct it, and run the step again.
   export TARGET_DB_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres
   ```
 
-- Real restore: a new Supabase project, same region, with a database password of
+- Real restore: a new Supabase project (a plan may limit how many are active:
+  staging's can be paused meanwhile), same region, with a database password of
   letters and digits only (another character would have to be percent-encoded in
   the URI), **closed** from its creation until step 7 is green: Data API off (the
   creation form's option, or the project's Data API settings), any option that
@@ -204,7 +206,7 @@ do $$ declare found text; begin
   select string_agg(what, ', ') into found from (
     select 'the migration history' where to_regclass('supabase_migrations.schema_migrations') is not null
     union all select 'accounts' where exists (select from auth.users)
-    union all (select 'public.' || relname from pg_class 
+    union all (select 'public.' || relname from pg_class
                where relnamespace = 'public'::regnamespace and relkind in ('r', 'p', 'v', 'm', 'f') limit 5)
     union all (select 'public.' || proname from pg_proc where pronamespace = 'public'::regnamespace limit 5)
   ) f (what);
@@ -321,18 +323,20 @@ each difference. It compares:
 - the migration history with `migrations.txt`, and the rows of each table with
   `data.sql`;
 - the public roles (`anon`, `authenticated`) with what Supabase gives them
-  elsewhere: no attribute that passes the policies by and no membership, no
-  privilege on a table of `auth` or on the migration history, row level security
-  on and no policy on the tables of accounts and sessions, no policy on
-  `storage`, no setting of the Data API stored in the database (`pgrst.…`), and
-  GraphQL closed (from the migration that closes it).
+  elsewhere: neither superuser, nor bypassing the policies, nor creating roles,
+  no membership, no privilege on a table of `auth` or on the migration history,
+  row level security on and no policy on the tables of accounts and sessions, no
+  policy on `storage`, no setting of the Data API stored in the database
+  (`pgrst.…`), and GraphQL closed (from the migration that closes it).
 
 Extensions that differ are printed and do not fail it: they are the dashboard's
-(below). It does not read the settings of the dashboard, the functions Supabase
-puts in `auth` (`auth.uid()` and the like), the other roles' attributes and
-memberships, the default privileges of Supabase's own `supabase_admin`, nor what
-extensions bring into other schemas: a new project's are Supabase's, and no step
-changes them.
+(below). It does not read the settings of the dashboard, the public roles' other
+attributes (login, replication, creating databases) and other stored settings,
+the other roles' attributes and memberships, the default privileges of Supabase's
+own `supabase_admin`, the functions of `auth` (`auth.uid()` and the like), nor
+schema `extensions` and the others extensions bring, whoever made what they hold:
+a new project's are Supabase's, and no step changes them beyond the settings
+`roles.sql` holds.
 
 Red: the database stays closed, and the files stay. What the lines mean:
 
@@ -345,6 +349,9 @@ Red: the database stays closed, and the files stay. What the lines mean:
 - "Nothing compared": the dump or the query did not run; run step 7 again once
   its error is dealt with;
 - rows, history, triggers: a step that did not finish;
+- a setting `pgrst.…` that `roles.sql` holds (`grep pgrst "$restore/roles.sql"`):
+  take that line out of `roles.sql`, start again, and set it in the dashboard's
+  API settings at the end;
 - a line about a role, a policy, a privilege or a setting with none of those
   causes: never revoke it by hand, start again with another new project.
 
