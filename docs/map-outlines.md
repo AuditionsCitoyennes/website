@@ -340,7 +340,8 @@ build both use, runs `scripts/deploy/outlines.sh`:
   names its build: a file never changes under it);
 - "Check the site" (`scripts/deploy/checkStagingSite.sh`), after the deploy:
   `root.json` must come back as that build's JSON, `application/json`,
-  immutable, or the deploy fails; it then records compression and the missing-file answer in the run's summary.
+  immutable, or the deploy fails; it then records compression and the
+  missing-file answer in the run's summary.
 
 Every miss fails the deploy: a lock missing or malformed, a release or asset
 missing (or GitHub unreachable: the same error), a hash or layout mismatch, a
@@ -445,13 +446,13 @@ plateau's own run is made once more unless one is under way. The scope, the
 camera, the lists and the files' chain are left as they are.
 
 **Production has no deploy yet** (`apps/web/wrangler.jsonc` is staging only).
-Whoever adds it MUST copy the staging workflow's two steps
-(`scripts/deploy/outlines.sh fetch` / `install`) and its fail-closed
-`root.json` check (the deploy fails when the lock's release is missing or
-`root.json` is served as HTML): without the files every production page pays
-two `root.json` requests (the second with `cache: "reload"`, the release-skew
-confirm) and falls back for the session: no plateau, no outline anywhere. R2
-only when world subdivisions or tiles arrive.
+Whoever adds it MUST copy the staging build's two steps
+(`scripts/deploy/outlines.sh fetch` / `install`) and the fail-closed
+`root.json` check of `checkStagingSite.sh` (the deploy fails when the lock's
+release is missing or `root.json` is served as HTML): without the files every
+production page pays two `root.json` requests (the second with
+`cache: "reload"`, the release-skew confirm) and falls back for the session: no
+plateau, no outline anywhere. R2 only when world subdivisions or tiles arrive.
 
 ### Local development
 

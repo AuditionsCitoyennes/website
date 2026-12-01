@@ -84,8 +84,27 @@ JSON
 gh api -X POST 'repos/{owner}/{repo}/environments/staging/deployment-branch-policies' -f name=dev -f type=branch
 gh api 'repos/{owner}/{repo}/environments/staging/deployment-branch-policies' --jq '.branch_policies[].name'   # dev, alone
 gh secret list                  # the repository's own: no STAGING_* name
-gh secret list --env staging    # all of them are here
+gh secret list --org AuditionsCitoyennes   # nor here (an organization owner)
+gh secret list --env staging    # all of them are here (Keys, below)
 ```
+
+Set the limit once `deploy-preview.yml` is on `dev`, not before: only then do
+previews run there. The first two commands go together, with no deploy under
+way: until the second has run, the environment takes no branch at all.
+
+A job of the environment also reads a secret of the repository or of the
+organization, so a name missing from the last list does not show in the runs.
+A secret cannot be read back, hence not moved. For a name found outside the
+environment, or missing from it, in this order:
+
+1. make a new value where the old one came from (a new Cloudflare token, a new
+   Scaleway key…);
+2. `gh secret set <name> --env staging`;
+3. run « Deploy staging API » and « Deploy staging site » by hand on `dev`,
+   both green;
+4. `gh secret delete <name>` (with `--org AuditionsCitoyennes` for the
+   organization's);
+5. revoke the old value.
 
 What guards these secrets is then what guards `dev`: its protection (a pull
 request, the required checks) and who may merge into it.
@@ -138,43 +157,50 @@ request's checks as « Staging preview ». None for a pull request from a fork o
 opened by Dependabot. Two workflows:
 
 1. `.github/workflows/preview-build.yml` (« Build preview »), on the pull
-   request, as its branch has it: the build, no secret, no environment. It
-   leaves the built files as the run's artifact `site`.
+   request, as its merge with its base has it: the build, no secret, no
+   environment. It leaves the built files as the run's artifact `site`.
 2. `.github/workflows/deploy-preview.yml` (« Deploy preview »), when that run
    ended well: always `dev`'s own file, on `dev`, in the environment `staging`.
-   It finds the pull request from the event and GitHub's API (the one open pull
-   request of this repository whose head is the commit that was built; none
-   when the head moved on, the newer commit having a run of its own), checks
-   the files (`scripts/deploy/previewTree.ts`), uploads them as a version of
-   the staging Worker with the address above, and checks the site as the
-   staging deploy does (`scripts/deploy/checkStagingSite.sh`).
+   It finds the pull request from the event and GitHub's API (the one pull
+   request of this repository whose head is the commit that was built, and
+   open; none when the head moved on, the newer commit having a run of its
+   own), checks the files (`scripts/deploy/previewTree.ts`), looks at the pull
+   request again, uploads the files as a version of the staging Worker with the
+   address above, and checks the site as the staging deploy does
+   (`scripts/deploy/checkStagingSite.sh`).
 
 The second one is listed under Actions, not among the pull request's checks:
 the status « Staging preview » says it is under way, gives the link, or names
-the run that failed.
+the run that failed. It is the commit's, so it names its pull request: two
+branches at one commit show the same status.
 
 What to know when a preview is not what you expect:
 
 - The Worker (`apps/web/worker`), its settings (`apps/web/wrangler.jsonc`) and
-  wrangler are `dev`'s. A pull request that changes the first two is previewed
-  with `dev`'s: the status and the run's summary say so. Try such a change with
-  `wrangler dev`, then on staging once merged.
-- A change to « Deploy preview » itself, its scripts included, takes effect
-  once merged.
+  wrangler are `dev`'s. A branch that changes the first two since it left `dev`
+  (its base's changes included, in a stack) is previewed with `dev`'s: the
+  status and the run's summary say so. Try such a change with `wrangler dev`,
+  then on staging once merged.
+- GitHub reads « Deploy preview », its scripts included, from `dev`: a change
+  to it takes effect once merged. The pull request that brings the file itself
+  is built, and has no preview.
 - The files are the site's static files: plain files with plain names
   (letters, digits, `.`, `_`, `-`, `@`; no name starting with a dot), one
   outline build, at most 20,000 files and 500 MB. `_headers` is the only one
   wrangler reads, at the root; `_redirects`, `.assetsignore` and the like are
   refused, so a build that starts to emit one needs `previewTree.ts` to take it
   first, in `dev`.
-- Two open pull requests of the same branch (two bases) have no preview: the
-  build does not say which one it was for.
+- Two pull requests of the same branch and commit, open or closed (two bases,
+  or one closed and opened again as a new one), have no preview until the next
+  commit: the build does not say which one it was for.
+- A preview is the merge with the base of the moment it was built: after a
+  change of base, push, or close and reopen the pull request.
 - The artifact is kept a day: to deploy a preview again after that, run « Build
   preview » again (or push).
 
-In a pull request whose base is not up to date with `dev` (a stacked one, for
-example), GitHub runs the workflow files of the base it has: rebase the base
-first when it holds none of the two files above.
+A pull request whose merge with its base still holds the former
+`deploy-staging-web.yml` (a stacked one, not rebased) gets no preview, and that
+workflow's deploy is refused: rebase the stack on `dev`.
 
 ### Setup (once)
 
@@ -199,7 +225,8 @@ gh variable set MAPBOX_STYLE --body <the mapbox:// style URL of apps/web/.env>
 
 `STAGING_PROXY_SECRET` is made up on the spot and never shown: both deploys
 read it from GitHub. After setting it, run « Deploy staging API » once, so the
-API knows it too.
+API knows it too. Then run « Deploy staging site » once: it creates the Worker
+that the previews are versions of.
 
 Below, `<account>` is the account's own `workers.dev` subdomain (step 1,
 e.g. `auditions-citoyennes`), written out: a `*` in its place would also match

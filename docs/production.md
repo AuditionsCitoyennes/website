@@ -355,13 +355,14 @@ front of it, the rehearsal's included, and the production build has no
 `noindex`, so a search engine that finds a link may list it. It shows what the
 previous site already shows publicly. It is removed after the switch.
 
-Before: the Cloudflare decision of [Accounts and keys](#cloudflare) is made,
-the database migrations meant for the live project are on it, staging was
-walked on the commit, every `PROD_*` name above is set but
-`PROD_ATTACH_DOMAINS`, and in Supabase → **Authentication → URL Configuration
-→ Redirect URLs** the rehearsal host's three pages are added, exact:
-`https://<rehearsal host>/admin`, `/auth` and `/reset-password`. Read and note
-the current values first. In Cloudflare → DNS, give the rehearsal host a
+Before: the environment `staging` takes the branch `dev` only and holds every
+`STAGING_*` secret, none outside it (docs/staging.md, The GitHub environment:
+its commands check both), the database migrations meant for the live project
+are on it, staging was walked on the commit, every `PROD_*` name above is set
+but `PROD_ATTACH_DOMAINS`, and in Supabase → **Authentication → URL
+Configuration → Redirect URLs** the rehearsal host's three pages are added,
+exact: `https://<rehearsal host>/admin`, `/auth` and `/reset-password`. Read
+and note the current values first. In Cloudflare → DNS, give the rehearsal host a
 placeholder record of the public names' kind: a `CNAME` to the same target as
 `www`, DNS only (grey cloud). The first site deploy must replace it, as the
 switch replaces the public names' records: the rehearsal proves that with
