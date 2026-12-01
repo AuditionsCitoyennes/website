@@ -307,6 +307,11 @@ jobs:
               -f description="$description" "$@" >/dev/null
           }
           see="Deploy preview, run $GITHUB_RUN_NUMBER"
+          # The version is at its address, whatever came after the upload.
+          if [ "$RESULT" != success ] && [ -n "$URL" ]; then
+            report failure "#$PR: uploaded, but its check did not pass: see Actions, $see"
+            exit 0
+          fi
           case "$RESULT" in
             success) ;;
             cancelled)
