@@ -201,24 +201,24 @@ test("settings that are not what they should be", () => {
 });
 
 test("what a site answers is shown as the plain value it is asked for", () => {
-  const hostile = "\n::error::x\n::add-mask::a\n##[add-path]x | `x` <img src=x> [a](b) $(id)\n";
+  const odd = "\n::error::x\n::add-mask::a\n##[add-path]x | `x` <img src=x> [a](b) $(id)\n";
   const value = `text/html | x\` <img src=x> [a](b) ##[error]x ${"y".repeat(5000)}`;
   const headers = { "Content-Type": value, "Content-Encoding": value, size_download: "9" };
   const root = `${outlines}/root.json`;
   const sites: Site[] = [
-    { ...good(), "/": { body: app + hostile.repeat(500) } },
-    { ...good(), "/api/health": health({ version: hostile, extra: hostile, details: {} }) },
-    { ...good(), "/api/health": health({ ip: hostile }) },
-    { ...good(), "/api/health": health({ serviceRole: hostile }) },
-    { ...good(), "/api/health": health({ ip: { a: hostile }, version: [hostile] }) },
-    { ...good(), "/api/health": { body: JSON.stringify(hostile) } },
-    { ...good(), "/api/health": { body: hostile } },
-    { ...good(), "/cdn-cgi/trace": { body: `ip=${hostile}ip=${hostile}` } },
-    { ...good(), "/api/places/facets": { body: hostile } },
-    { ...good(), [root]: { headers: { ...json, "X-Name": value }, body: hostile } },
-    { ...good(), [`${outlines}/k/fr_dep_69.json`]: { headers, body: hostile } },
-    { ...good(), [`${outlines}/k/fr_dep_62.json`]: { headers, body: hostile } },
-    { ...good(), [`${outlines}/k/fr_dep_zz.json`]: { headers, body: hostile } },
+    { ...good(), "/": { body: app + odd.repeat(500) } },
+    { ...good(), "/api/health": health({ version: odd, extra: odd, details: {} }) },
+    { ...good(), "/api/health": health({ ip: odd }) },
+    { ...good(), "/api/health": health({ serviceRole: odd }) },
+    { ...good(), "/api/health": health({ ip: { a: odd }, version: [odd] }) },
+    { ...good(), "/api/health": { body: JSON.stringify(odd) } },
+    { ...good(), "/api/health": { body: odd } },
+    { ...good(), "/cdn-cgi/trace": { body: `ip=${odd}ip=${odd}` } },
+    { ...good(), "/api/places/facets": { body: odd } },
+    { ...good(), [root]: { headers: { ...json, "X-Name": value }, body: odd } },
+    { ...good(), [`${outlines}/k/fr_dep_69.json`]: { headers, body: odd } },
+    { ...good(), [`${outlines}/k/fr_dep_62.json`]: { headers, body: odd } },
+    { ...good(), [`${outlines}/k/fr_dep_zz.json`]: { headers, body: odd } },
   ];
   for (const site of sites) {
     const r = check(site);

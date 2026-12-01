@@ -5,15 +5,18 @@
 //   node scripts/deploy/previewPull.ts <event.json> <pulls.json>
 //
 // <event.json> is the workflow_run event, <pulls.json> GitHub's answer for the
-// open pull requests of the run's branch. Writes `number=` and `sha=` to
-// $GITHUB_OUTPUT when there is exactly one pull request to deploy; otherwise
-// says why and writes nothing: the preview is skipped, the run is not failed.
+// pull requests of the run's branch, open and closed, as pages (`gh api
+// --paginate --slurp`). Writes `number=` and `sha=` to $GITHUB_OUTPUT when
+// there is exactly one pull request to deploy; otherwise says why and writes
+// nothing: the preview is skipped, the run is not failed.
 //
-// The pull request is the open one, of this repository's own branch, whose
-// head is the commit that was built. Once its head has moved on there is none:
-// the newer commit has a run of its own. Who started the run, or started it
-// again, is not looked at: it changes neither the pull request, nor its
-// author, nor the commit, and only someone who can write here may do it.
+// The pull request is the only one, of this repository's own branch, whose
+// head is the commit that was built, and it is open. A closed one keeps the
+// head it had, so it counts: the run does not say which of two it was for.
+// Once the head has moved on there is none: the newer commit has a run of its
+// own. Who started the run, or started it again, is not looked at: it changes
+// neither the pull request, nor its author, nor the commit, and only someone
+// who can write here may do it.
 
 import { appendFileSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -55,17 +58,18 @@ export function pullOf(event: WorkflowRunEvent, pulls: Pull[], repository: strin
 
   const found = pulls.filter(
     (pull) =>
-      pull.state === "open" &&
       pull.head?.sha === sha &&
       pull.head.ref === run.head_branch &&
       pull.head.repo?.full_name === repository,
   );
   if (found.length === 0) {
-    return { skip: `no open pull request has ${sha} as its head: it moved on, or was closed` };
+    return { skip: `no pull request has ${sha} as its head: it moved on` };
   }
-  // One branch, two bases: the run does not say which of them it was for.
-  if (found.length > 1) return { skip: `${found.length} open pull requests have ${sha} as head` };
-  const [{ number, user }] = found;
+  if (found.length > 1) {
+    return { skip: `${found.length} pull requests, open or closed, have ${sha} as head` };
+  }
+  const [{ number, state, user }] = found;
+  if (state !== "open") return { skip: "the pull request is closed" };
   if (!user?.login || user.login === "dependabot[bot]") {
     return { skip: "no preview for a pull request Dependabot opened" };
   }
@@ -81,13 +85,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.error("usage: previewPull.ts <event.json> <pulls.json>");
     process.exit(2);
   }
-  const pulls = JSON.parse(readFileSync(pullsFile, "utf8")) as Pull[];
-  if (!Array.isArray(pulls)) {
+  const pages = JSON.parse(readFileSync(pullsFile, "utf8")) as Pull[][];
+  if (!Array.isArray(pages) || !pages.every(Array.isArray)) {
     console.log("::error::GitHub gave no list of pull requests");
     process.exit(1);
   }
   const event = JSON.parse(readFileSync(eventFile, "utf8")) as WorkflowRunEvent;
-  const found = pullOf(event, pulls, process.env.GITHUB_REPOSITORY ?? "");
+  const found = pullOf(event, pages.flat(), process.env.GITHUB_REPOSITORY ?? "");
   if ("skip" in found) {
     console.log(`nothing to deploy: ${found.skip}`);
   } else {

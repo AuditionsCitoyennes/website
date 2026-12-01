@@ -21,17 +21,6 @@ on:
     workflows: ["Build preview"]
     types: [completed]
 
-# A newer build of the same branch replaces the running deploy: the builds of a
-# pull request end in order, one at a time. A run with nothing to deploy has a
-# group of its own, and replaces nothing.
-concurrency:
-  group: >-
-    deploy-preview-${{ github.event.workflow_run.event == 'pull_request' &&
-    github.event.workflow_run.conclusion == 'success' &&
-    format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) ||
-    github.run_id }}
-  cancel-in-progress: true
-
 permissions: {}
 
 env:
@@ -55,7 +44,7 @@ jobs:
       # Empty when there is nothing to deploy: the jobs below are skipped.
       number: ${{ steps.pull.outputs.number }}
       sha: ${{ steps.pull.outputs.sha }}
-      # true when the pull request changes the Worker, which stays dev's here.
+      # true when the commit changes the Worker, which stays dev's here.
       worker: ${{ steps.worker.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,31 +57,39 @@ jobs:
           node-version-file: .nvmrc
 
       # The event's own list of pull requests is not used: GitHub may leave it
-      # empty, or put there every pull request of the branch. The open ones of
-      # the branch are asked for, and the script keeps the one whose head is
-      # the commit that was built.
+      # empty, or put there every pull request of the branch. Those of the
+      # branch are asked for, and the script keeps the one whose head is the
+      # commit that was built.
       - name: Find the pull request
         id: pull
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
-          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
-            -f state=open -f head="$GITHUB_REPOSITORY_OWNER:$BRANCH" -f per_page=100 \
+          gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=all -f head="$GITHUB_REPOSITORY_OWNER:$BRANCH" -f per_page=100 \
             > "$RUNNER_TEMP/pulls.json"
           node scripts/deploy/previewPull.ts "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/pulls.json"
 
+      # Since the commit's branch left dev, whatever the pull request's base:
+      # the objects git has for the two, there and at the commit.
       - name: Does it change the Worker?
         id: worker
         if: steps.pull.outputs.number != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ steps.pull.outputs.number }}
+          SHA: ${{ steps.pull.outputs.sha }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" \
-            --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed"
+          repo="repos/$GITHUB_REPOSITORY"
+          worker() { # COMMIT
+            gh api "$repo/contents/apps/web?ref=$1" \
+              --jq '.[] | select(.name == "worker" or .name == "wrangler.jsonc") | "\(.name) \(.sha)"'
+          }
+          left=$(gh api "$repo/compare/$GITHUB_SHA...$SHA?per_page=1" --jq .merge_base_commit.sha)
+          before=$(worker "$left")
+          after=$(worker "$SHA")
           changed=false
-          if grep -qE '^apps/web/(worker/|wrangler\.jsonc$)' "$RUNNER_TEMP/changed"; then changed=true; fi
+          if [ "$before" != "$after" ]; then changed=true; fi
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
   pending:
@@ -107,11 +104,12 @@ jobs:
       - name: Write the status
         env:
           GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.pull.outputs.number }}
           SHA: ${{ needs.pull.outputs.sha }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
             -f state=pending -f context="Staging preview" \
-            -f description="Deploying this pull request's site" >/dev/null
+            -f description="Deploying #$PR's site" >/dev/null
 
   deploy:
     needs: pull
@@ -119,11 +117,20 @@ jobs:
     runs-on: ubuntu-24.04
     environment: staging
     timeout-minutes: 25
+    # One deploy of a pull request at a time. The running one is not cancelled:
+    # each looks at the pull request again right before it uploads, and uploads
+    # nothing once the head has moved on. A waiting one is replaced.
+    concurrency:
+      group: deploy-preview-${{ needs.pull.outputs.number }}
+      cancel-in-progress: false
     permissions:
       contents: read
+      pull-requests: read
       # The artifact of another run.
       actions: read
     outputs:
+      # Empty when the pull request moved on before the upload.
+      number: ${{ steps.again.outputs.number }}
       url: ${{ steps.deploy.outputs.url }}
     env:
       PR: ${{ needs.pull.outputs.number }}
@@ -178,10 +185,24 @@ jobs:
       # No package's install script runs.
       - run: npm ci --ignore-scripts --no-audit --no-fund
 
+      # As the job `pull` did: time has passed since, and a job run again on
+      # its own has that job's earlier answer.
+      - name: Look at the pull request again
+        id: again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=all -f head="$GITHUB_REPOSITORY_OWNER:$BRANCH" -f per_page=100 \
+            > "$RUNNER_TEMP/pulls.json"
+          node scripts/deploy/previewPull.ts "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/pulls.json"
+
       # A version of the staging Worker, with the pull request's files, at an
       # address of its own: the staging site stays on its own version.
       - name: Deploy
         id: deploy
+        if: steps.again.outputs.number == needs.pull.outputs.number
         working-directory: apps/web
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
@@ -219,6 +240,7 @@ jobs:
           echo "url=$url" >> "$GITHUB_OUTPUT"
 
       - name: Say what is deployed
+        if: steps.deploy.outputs.url != ''
         env:
           WORKER_CHANGED: ${{ needs.pull.outputs.worker }}
           FILES: ${{ steps.files.outputs.files }}
@@ -230,7 +252,7 @@ jobs:
             echo "$FILES files, $BYTES bytes, built from \`$SHA\`. The Worker and its settings are dev's, \`$GITHUB_SHA\`."
             if [ "$WORKER_CHANGED" = true ]; then
               echo ""
-              echo "This pull request changes apps/web/worker or apps/web/wrangler.jsonc: that part is not in its preview."
+              echo "Its branch changes apps/web/worker or apps/web/wrangler.jsonc: that part is not in its preview."
             fi
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
@@ -238,6 +260,7 @@ jobs:
       # The same check as the staging site's, on what is deployed as on what
       # it answers.
       - name: Check the site
+        if: steps.deploy.outputs.url != ''
         env:
           TITLE: Preview deployed
           URL: ${{ steps.deploy.outputs.url }}
@@ -251,12 +274,16 @@ jobs:
         run: scripts/deploy/checkStagingSite.sh
 
   # A workflow_run run does not show in the pull request's checks: the status
-  # says how it ended, whatever happened. It links this pull request's preview
-  # address and nothing else.
+  # says how it ended, whatever happened, the search for the pull request
+  # included. A status belongs to the commit, which two branches may share: it
+  # names the pull request. It links that one's preview address and nothing
+  # else.
   status:
     name: Link the preview from the pull request
     needs: [pull, pending, deploy]
-    if: always() && needs.pull.outputs.number != ''
+    if: >-
+      always() && (needs.pull.outputs.number != '' ||
+      (needs.pull.result != 'success' && needs.pull.result != 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -266,9 +293,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RESULT: ${{ needs.deploy.result }}
+          DEPLOYED: ${{ needs.deploy.outputs.number }}
           URL: ${{ needs.deploy.outputs.url }}
           PR: ${{ needs.pull.outputs.number }}
-          SHA: ${{ needs.pull.outputs.sha }}
+          SHA: ${{ needs.pull.outputs.sha || github.event.workflow_run.head_sha }}
           WORKER_CHANGED: ${{ needs.pull.outputs.worker }}
         run: |
           report() { # STATE DESCRIPTION [gh api's other arguments]
@@ -278,22 +306,27 @@ jobs:
               -f state="$state" -f context="Staging preview" \
               -f description="$description" "$@" >/dev/null
           }
+          see="Deploy preview, run $GITHUB_RUN_NUMBER"
           case "$RESULT" in
             success) ;;
             cancelled)
-              report error "Deploy cancelled, or replaced by a newer one (Deploy preview, run $GITHUB_RUN_NUMBER)"
+              report error "${PR:+#$PR: }deploy cancelled, or replaced by a newer one ($see)"
               exit 0
               ;;
             *)
-              report failure "Not deployed: see Actions, Deploy preview, run $GITHUB_RUN_NUMBER"
+              report failure "${PR:+#$PR: }not deployed: see Actions, $see"
               exit 0
               ;;
           esac
+          if [ -z "$DEPLOYED" ]; then
+            report error "#$PR: not deployed, the pull request moved on or was closed ($see)"
+            exit 0
+          fi
           if ! [[ "$URL" =~ ^https://pr-$PR-$WORKER\.[a-z0-9-]+\.workers\.dev$ ]]; then
-            report error "Not linked: see Actions, Deploy preview, run $GITHUB_RUN_NUMBER"
+            report error "#$PR: not linked, see Actions, $see"
             echo "::error::the deploy gave an address that is not this pull request's preview"
             exit 1
           fi
-          description="Open this pull request's site"
+          description="Open #$PR's site"
           [ "$WORKER_CHANGED" != true ] || description="$description (with dev's Worker, not its own)"
           report success "$description" -f target_url="$URL"

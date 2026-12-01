@@ -39,28 +39,31 @@ function skipped(found: ReturnType<typeof pullOf>, why: RegExp) {
   assert.match(found.skip, why);
 }
 
-test("the one open pull request whose head is the commit built", () => {
+test("the one pull request whose head is the commit built", () => {
   assert.deepEqual(of(run, [pull]), { number: 12, sha: SHA });
   const others = [
     { ...pull, number: 13, head: { ...pull.head, ref: "other" } },
     { ...pull, number: 14, head: { ...pull.head, sha: OTHER } },
-    { ...pull, number: 15, state: "closed" },
+    { ...pull, number: 15, state: "closed", head: { ...pull.head, sha: OTHER } },
     { ...pull, number: 16, head: { ...pull.head, repo: { full_name: "fork/website" } } },
     { ...pull, number: 17, head: { ...pull.head, repo: null } },
     { number: 18 },
   ];
   assert.deepEqual(of(run, [...others, pull]), { number: 12, sha: SHA });
-  skipped(of(run, others), /no open pull request/);
+  skipped(of(run, others), /no pull request/);
 });
 
-test("no pull request, or two of the same branch", () => {
-  skipped(of(run, []), /no open pull request/);
-  skipped(of(run, [pull, { ...pull, number: 13 }]), /2 open pull requests/);
+test("no pull request, or two of the same branch and commit, open or closed", () => {
+  const second = { ...pull, number: 13 };
+  skipped(of(run, []), /no pull request/);
+  skipped(of(run, [pull, second]), /2 pull requests/);
+  skipped(of(run, [pull, { ...second, state: "closed" }]), /2 pull requests/);
+  skipped(of(run, [{ ...second, state: "closed" }, pull]), /2 pull requests/);
 });
 
 test("the head moved on, or the pull request was closed", () => {
   skipped(of(run, [{ ...pull, head: { ...pull.head, sha: OTHER } }]), /moved on/);
-  skipped(of(run, [{ ...pull, state: "closed" }]), /was closed/);
+  skipped(of(run, [{ ...pull, state: "closed" }]), /is closed/);
 });
 
 test("a fork's, or a deleted repository's", () => {
@@ -106,14 +109,18 @@ test("as the workflow calls it: outputs, or none", () => {
     );
     return { r, output: existsSync(output) ? readFileSync(output, "utf8") : "" };
   };
-  const found = call([pull]);
+  const found = call([[pull]]);
   assert.equal(found.r.status, 0, found.r.stderr);
   assert.equal(found.output, `number=12\nsha=${SHA}\n`);
-  const none = call([]);
-  assert.equal(none.r.status, 0, none.r.stderr);
-  assert.equal(none.output, "");
-  assert.match(none.r.stdout, /^nothing to deploy: /);
-  const error = call({ message: "Not Found" });
-  assert.equal(error.r.status, 1);
-  assert.equal(error.output, "");
+  for (const pages of [[], [[]], [[pull], [{ ...pull, number: 13, state: "closed" }]]]) {
+    const none = call(pages);
+    assert.equal(none.r.status, 0, none.r.stderr);
+    assert.equal(none.output, "");
+    assert.match(none.r.stdout, /^nothing to deploy: /);
+  }
+  for (const answer of [{ message: "Not Found" }, [{ message: "Not Found" }]]) {
+    const error = call(answer);
+    assert.equal(error.r.status, 1);
+    assert.equal(error.output, "");
+  }
 });
