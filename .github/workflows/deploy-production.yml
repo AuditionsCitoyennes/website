@@ -17,17 +17,22 @@ name: Deploy production
 # environment, and hands the files over as an artifact: `site` runs no package
 # script and no build. The tools (scripts/deploy, wrangler) come from this
 # workflow's own commit; what is built and deployed comes from the target
-# commit, checked out apart, in target/.
+# commit, checked out apart, in target/. `check` holds no secret either: it asks
+# the site as it answers now, and deploys nothing.
+#
+# The site is served by the Worker's routes (scripts/deploy/productionSite.ts).
+# No job reads or writes a DNS record: the owner turns each record's cloud, the
+# switch and its way back.
 on:
   workflow_dispatch:
     inputs:
       target:
         description: What to deploy
         type: choice
-        options: [both, api, site]
+        options: [both, api, site, check]
         default: both
       commit:
-        description: A commit of dev (empty = the one staging runs)
+        description: A commit of dev (empty = the one staging runs; for check, any)
         type: string
         default: ""
       api_image:
@@ -39,9 +44,10 @@ on:
         type: string
         default: ""
 
-# One deploy at a time, never cut off halfway.
+# One deploy at a time, never cut off halfway. A check waits for no deploy (one
+# that waits for its approval, on switch day).
 concurrency:
-  group: deploy-production
+  group: deploy-production${{ inputs.target == 'check' && '-check' || '' }}
   cancel-in-progress: false
 
 permissions:
@@ -68,8 +74,12 @@ jobs:
       worker_version: ${{ steps.what.outputs.worker_version }}
       host: ${{ steps.hosts.outputs.host }}
       origin: ${{ steps.hosts.outputs.origin }}
-      domains: ${{ steps.hosts.outputs.domains }}
+      public: ${{ steps.hosts.outputs.public }}
+      public_host: ${{ steps.hosts.outputs.public_host }}
       alias: ${{ steps.hosts.outputs.alias }}
+      routes: ${{ steps.hosts.outputs.routes }}
+      # A host of the zone that Cloudflare always proxies.
+      edge: ${{ steps.hosts.outputs.edge }}
     steps:
       # The environment allows dev only; this says so before anything waits
       # for a review.
@@ -95,7 +105,7 @@ jobs:
         env:
           PROD_SITE_HOST: ${{ vars.PROD_SITE_HOST }}
           PROD_REHEARSAL_HOST: ${{ vars.PROD_REHEARSAL_HOST }}
-          PROD_ATTACH_DOMAINS: ${{ vars.PROD_ATTACH_DOMAINS }}
+          PROD_PUBLIC: ${{ vars.PROD_PUBLIC }}
         run: |
           # Its error line is printed whether it fails or not.
           status=0
@@ -104,15 +114,26 @@ jobs:
           [ "$status" = 0 ] || exit 1
           echo "$hosts" >> "$GITHUB_OUTPUT"
 
+      # A public site is never deployed as a rehearsal (PROD_PUBLIC unset by
+      # mistake, or the record turned before it was set).
+      - name: The public host is not public yet
+        if: steps.hosts.outputs.public != 'true'
+        env:
+          PUBLIC_HOST: ${{ steps.hosts.outputs.public_host }}
+        run: scripts/deploy/checkProductionSite.sh guard
+
       - name: What is deployed
         id: what
+        if: inputs.target != 'check'
         env:
           TARGET: ${{ inputs.target }}
           COMMIT: ${{ inputs.commit }}
           API_IMAGE: ${{ inputs.api_image }}
           WORKER_VERSION: ${{ inputs.worker_version }}
           ORIGIN: ${{ steps.hosts.outputs.origin }}
-          DOMAINS: ${{ steps.hosts.outputs.domains }}
+          PUBLIC_SITE: ${{ steps.hosts.outputs.public }}
+          ROUTES: ${{ steps.hosts.outputs.routes }}
+          PROD_CLOUDFLARE_ZONE_ID: ${{ vars.PROD_CLOUDFLARE_ZONE_ID }}
           GH_TOKEN: ${{ github.token }}
         run: |
           fail() {
@@ -200,6 +221,11 @@ jobs:
             fi
             worker=$(node scripts/deploy/productionSite.ts worker "$worker_file") || fail "${sha:-this workflow}: ${worker#::error::}"
             echo "$worker"
+            if [ -z "$WORKER_VERSION" ]; then
+              routed=$(node scripts/deploy/productionSite.ts config "$worker_file" "$RUNNER_TEMP/wrangler.production.json") ||
+                fail "${routed#::error::}"
+              echo "$routed"
+            fi
           fi
           {
             echo "sha=$sha"
@@ -217,8 +243,8 @@ jobs:
             echo "| Commit | \`${sha:-none}\` |"
             echo "| API rollback to the image | \`${API_IMAGE:-no}\` |"
             echo "| Site rollback to the Worker version | \`${WORKER_VERSION:-no}\` |"
-            echo "| Site | $ORIGIN |"
-            echo "| Custom domains | $DOMAINS |"
+            echo "| Site | $ORIGIN ($([ -n "$PUBLIC_SITE" ] && echo public || echo rehearsal)) |"
+            echo "| Routes | $ROUTES |"
             echo "| Staging's API runs | \`${staging_api_version:-?}\` |"
             echo "| Staging's site runs | \`${staging_site_version:-?}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -344,9 +370,8 @@ jobs:
           # EMAIL_MODE: production sends for real ("live", its default).
           ENV_APP_ENV: production
           ENV_LOG_LEVEL: info
-          # The site's address as this deploy serves it: the rehearsal host
-          # until PROD_ATTACH_DOMAINS, then the public one (CORS, the links
-          # of the emails).
+          # The site's address: the rehearsal host until PROD_PUBLIC, then
+          # the public one (CORS, the links of the emails).
           ENV_PUBLIC_APP_URL: ${{ needs.plan.outputs.origin }}
           ENV_WEB_ORIGIN: ${{ needs.plan.outputs.origin }}
           ENV_SUPABASE_URL: ${{ env.SUPABASE_URL }}
@@ -516,6 +541,15 @@ jobs:
         working-directory: target
         run: scripts/deploy/outlines.sh install
 
+      # What the checks tell this version by, whatever answers at the host
+      # (scripts/deploy/checkProductionSite.sh). The commit is public: this
+      # run's summary says it.
+      - name: Name the version
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          jq -cn --arg commit "$SHA" '{commit: $commit}' > target/apps/web/dist/version.json
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: site-production
@@ -535,15 +569,13 @@ jobs:
        (needs.site-build.result == 'skipped' && needs.plan.outputs.worker_version != '')) }}
     runs-on: ubuntu-24.04
     environment: production
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.PROD_CLOUDFLARE_ACCOUNT_ID }}
       API_ORIGIN: ${{ vars.PROD_API_ORIGIN }}
       SHA: ${{ needs.plan.outputs.sha }}
       WORKER_VERSION: ${{ needs.plan.outputs.worker_version }}
-      ORIGIN: ${{ needs.plan.outputs.origin }}
-      DOMAINS: ${{ needs.plan.outputs.domains }}
-      ALIAS: ${{ needs.plan.outputs.alias }}
+      ROUTES: ${{ needs.plan.outputs.routes }}
     steps:
       - name: Check the settings
         env:
@@ -596,15 +628,17 @@ jobs:
           name: site-production
           path: target/apps/web/dist
 
-      # The custom domains named here are the Worker's whole set: one it had
-      # and is no longer given is detached, and a DNS record of the same name
-      # is replaced (wrangler, run without a terminal). PROD_ATTACH_DOMAINS
-      # says which: docs/production.md.
+      # With routes and no custom domain, wrangler reads and writes no DNS
+      # record: a host is served once its record is proxied (orange cloud),
+      # and not before. The same routes on every deploy: publishing them may
+      # remove one no longer named. They are published after the version is
+      # made current; a rollback changes none.
       - name: Deploy
         id: deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.PROD_CLOUDFLARE_API_TOKEN }}
           PROXY_SECRET: ${{ secrets.PROD_PROXY_SECRET }}
+          PROD_CLOUDFLARE_ZONE_ID: ${{ vars.PROD_CLOUDFLARE_ZONE_ID }}
         run: |
           wrangler="$GITHUB_WORKSPACE/node_modules/.bin/wrangler"
           if [ -n "$WORKER_VERSION" ]; then
@@ -618,91 +652,59 @@ jobs:
           secrets="$RUNNER_TEMP/secrets.env"
           trap 'rm -f "$secrets"' EXIT
           (umask 077 && printf 'PROXY_SECRET=%s\n' "$PROXY_SECRET" > "$secrets")
-          flags=()
-          for domain in $DOMAINS; do flags+=(--domain "$domain"); done
+          node scripts/deploy/productionSite.ts config target/apps/web/wrangler.jsonc target/apps/web/wrangler.production.json
           cd target/apps/web
           set -o pipefail
-          "$wrangler" deploy --env production --secrets-file "$secrets" \
-            --var "API_ORIGIN:$API_ORIGIN" "${flags[@]}" --message "$SHA" | tee "$RUNNER_TEMP/deploy.log"
+          if ! "$wrangler" deploy --config wrangler.production.json --env production \
+            --secrets-file "$secrets" --var "API_ORIGIN:$API_ORIGIN" --message "$SHA" |
+            tee "$RUNNER_TEMP/deploy.log"; then
+            echo "::error::wrangler failed, maybe after the new version was made current and before its routes: read Cloudflare → auditions-production → Deployments, and Settings → Domains & Routes (docs/production.md, Rollback)"
+            exit 1
+          fi
           # The version a rollback to this deploy names.
           version=$(sed -n 's/^Current Version ID: *\([0-9a-f-]\{36\}\)$/\1/p' "$RUNNER_TEMP/deploy.log" | head -1)
           [ -n "$version" ] || echo "::warning::no version id in wrangler's output: Cloudflare → auditions-production → Deployments has it"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # Asked as any visitor: no Access pass, no secret. The site is public.
+      # Asked as any visitor: no Access pass, no secret. Until the site is
+      # public, the rehearsal host's record may still be DNS only: the summary
+      # then says prepared, not live.
       - name: Check the site
         env:
+          ORIGIN: ${{ needs.plan.outputs.origin }}
+          PUBLIC: ${{ needs.plan.outputs.public }}
+          PUBLIC_HOST: ${{ needs.plan.outputs.public_host }}
+          ALIAS: ${{ needs.plan.outputs.alias }}
+          EDGE_HOST: ${{ needs.plan.outputs.edge }}
+          PREPARED_OK: ${{ needs.plan.outputs.public != 'true' }}
+          # A rolled back version carries its own.
+          COMMIT: ${{ needs.plan.outputs.worker_version == '' && needs.plan.outputs.sha || '' }}
+          INDEX: ${{ needs.plan.outputs.worker_version == '' && 'target/apps/web/dist/index.html' || '' }}
           BUILD: ${{ needs.site-build.outputs.outlines }}
-          VERSION: ${{ steps.deploy.outputs.version }}
-        run: |
-          fail() {
-            echo "::error::$*"
-            exit 1
-          }
-          # A new custom domain waits for its certificate (minutes, the first
-          # time).
-          for _ in $(seq 1 60); do
-            code=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "$ORIGIN/" || true)
-            [ "$code" = 200 ] && break
-            if [ "$code" = 302 ] || [ "$code" = 401 ] || [ "$code" = 403 ]; then
-              fail "$ORIGIN/ answers $code: something stands in front of it (Cloudflare Access?); production is public"
-            fi
-            sleep 10
-          done
-          [ "$code" = 200 ] || fail "$ORIGIN/ answers $code"
-          for path in / /temoignages; do
-            page=$(curl -sSf --max-time 10 -D "$RUNNER_TEMP/page.headers" "$ORIGIN$path") || page=""
-            grep -q '<div id="app"' <<<"$page" || fail "$ORIGIN$path is not the app's page"
-          done
-          if grep -qi '^x-robots-tag:' "$RUNNER_TEMP/page.headers"; then
-            fail "$ORIGIN/ answers with an X-Robots-Tag: search engines would leave the site"
-          fi
-          robots=$(curl -sS --max-time 10 -D "$RUNNER_TEMP/robots.headers" "$ORIGIN/robots.txt" || true)
-          if grep -qi '^content-type: text/plain' "$RUNNER_TEMP/robots.headers" &&
-            grep -qiE '^\s*disallow\s*:\s*/\s*$' <<<"$robots"; then
-            fail "$ORIGIN/robots.txt turns every search engine away"
-          fi
-          # The API through the Worker: up, its database read with the shared
-          # secret (the API answers the Worker only), and its WEB_ORIGIN this
-          # site (the API was deployed for the same hosts).
-          health=$(curl -sSf --max-time 20 "$ORIGIN/api/health")
-          jq -e '.status == "ok"' <<<"$health" >/dev/null || fail "/api/health: $health"
-          facets=$(curl -sSf --max-time 30 -D "$RUNNER_TEMP/api.headers" -H "Origin: $ORIGIN" "$ORIGIN/api/places/facets") ||
-            fail "$ORIGIN/api/places/facets does not answer: PROD_PROXY_SECRET the same on both sides? PROD_API_ORIGIN?"
-          jq -e '.themes | type == "array"' <<<"$facets" >/dev/null || fail "/api/places/facets is not the API's answer"
-          allowed=$(sed -n 's/^access-control-allow-origin: *//Ip' "$RUNNER_TEMP/api.headers" | tr -d '\r')
-          [ "$allowed" = "$ORIGIN" ] ||
-            fail "the API's WEB_ORIGIN is ${allowed:-unset}, not $ORIGIN: deploy the API with the same PROD_ATTACH_DOMAINS (target both)"
-          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$ORIGIN/api/outbox")
-          [ "$code" = 404 ] || fail "$ORIGIN/api/outbox answers $code: production must not serve it"
-          # The public host's other name sends to it for good, path and query
-          # kept.
-          if [ -n "$ALIAS" ]; then
-            expected="$ORIGIN/temoignages?from=deploy"
-            for _ in $(seq 1 30); do
-              moved=$(curl -s --max-time 10 -o /dev/null -w '%{http_code} %{redirect_url}' \
-                "https://$ALIAS/temoignages?from=deploy" || true)
-              [[ "$moved" == "301 $expected" || "$moved" == "308 $expected" ]] && break
-              sleep 10
-            done
-            [[ "$moved" == "301 $expected" || "$moved" == "308 $expected" ]] ||
-              fail "https://$ALIAS answers \"$moved\", not a permanent redirect to $expected: the redirect rule of docs/production.md"
-          fi
-          # The outline build, served by the site (not for a rollback: the
-          # version carries its own).
-          if [ -n "$BUILD" ]; then
-            root=$(curl -sSf --max-time 20 "$ORIGIN/map-data/outlines/$BUILD/root.json" || true)
-            jq -e --arg b "$BUILD" '.v == 1 and .build == $b' <<<"$root" >/dev/null 2>&1 ||
-              fail "outline build $BUILD not served: see docs/map-outlines.md \"Hosting\""
-          fi
-          {
-            echo "### Production site deployed"
-            echo ""
-            echo "| | |"
-            echo "|---|---|"
-            echo "| URL | $ORIGIN |"
-            echo "| Commit | \`${SHA:-}\` |"
-            echo "| Worker version made current (a site rollback's worker_version) | \`${VERSION:-?}\` |"
-            echo "| Custom domains | $DOMAINS |"
-            echo "| Redirected to it | ${ALIAS:-none before the switch} |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          TITLE: Production site deployed
+          WORKER: ${{ steps.deploy.outputs.version }}
+        run: scripts/deploy/checkProductionSite.sh site
+
+  # The site as it answers now: after a record's cloud was turned, either way.
+  check:
+    needs: plan
+    if: inputs.target == 'check'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the site
+        env:
+          ORIGIN: ${{ needs.plan.outputs.origin }}
+          PUBLIC: ${{ needs.plan.outputs.public }}
+          PUBLIC_HOST: ${{ needs.plan.outputs.public_host }}
+          ALIAS: ${{ needs.plan.outputs.alias }}
+          EDGE_HOST: ${{ needs.plan.outputs.edge }}
+          COMMIT: ${{ inputs.commit }}
+          TRIES: 20
+          TITLE: Production site checked
+          ROUTES: ${{ needs.plan.outputs.routes }}
+        run: scripts/deploy/checkProductionSite.sh site

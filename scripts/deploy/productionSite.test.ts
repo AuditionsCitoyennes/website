@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,6 +9,7 @@ import {
   aliasOf,
   checkProductionWorker,
   jsonc,
+  routedConfig,
   siteHosts,
   stagingApiOrigin,
   stagingHosts,
@@ -17,53 +18,60 @@ import {
 const SCRIPT = fileURLToPath(new URL("./productionSite.ts", import.meta.url));
 const WRANGLER = fileURLToPath(new URL("../../apps/web/wrangler.jsonc", import.meta.url));
 
-test("before the switch: the rehearsal host alone, the public names left to the previous site", () => {
-  assert.deepEqual(
-    siteHosts({ PROD_SITE_HOST: "www.example.org", PROD_REHEARSAL_HOST: "next.example.org" }),
-    {
-      host: "next.example.org",
-      origin: "https://next.example.org",
-      domains: ["next.example.org"],
-      alias: null,
-    },
-  );
+const ZONE = "0123456789abcdef0123456789abcdef";
+const REHEARSAL = { PROD_SITE_HOST: "www.example.org", PROD_REHEARSAL_HOST: "next.example.org" };
+
+test("before the switch: the site is checked at the rehearsal host, the public host only routed", () => {
+  assert.deepEqual(siteHosts(REHEARSAL), {
+    host: "next.example.org",
+    origin: "https://next.example.org",
+    public: false,
+    publicHost: "www.example.org",
+    alias: "example.org",
+    routes: ["www.example.org", "next.example.org"],
+  });
 });
 
-test("from switch day on: the public host and its other name, which redirects to it", () => {
-  assert.deepEqual(
-    siteHosts({
-      PROD_SITE_HOST: "www.example.org",
-      PROD_REHEARSAL_HOST: "next.example.org",
-      PROD_ATTACH_DOMAINS: "true",
-    }),
-    {
-      host: "www.example.org",
-      origin: "https://www.example.org",
-      domains: ["www.example.org", "example.org"],
-      alias: "example.org",
-    },
-  );
+test("from switch day on: the public host, and the same routes", () => {
+  const hosts = siteHosts({ ...REHEARSAL, PROD_PUBLIC: "true" });
+  assert.deepEqual(hosts, {
+    host: "www.example.org",
+    origin: "https://www.example.org",
+    public: true,
+    publicHost: "www.example.org",
+    alias: "example.org",
+    routes: ["www.example.org", "next.example.org"],
+  });
+  // Setting or losing PROD_PUBLIC changes no route.
+  assert.deepEqual(hosts.routes, siteHosts(REHEARSAL).routes);
   // The bare domain as the public host: www is the other name. No rehearsal
   // host is needed any more.
-  assert.deepEqual(siteHosts({ PROD_SITE_HOST: "example.org", PROD_ATTACH_DOMAINS: "true" }), {
+  assert.deepEqual(siteHosts({ PROD_SITE_HOST: "example.org", PROD_PUBLIC: "true" }), {
     host: "example.org",
     origin: "https://example.org",
-    domains: ["example.org", "www.example.org"],
+    public: true,
+    publicHost: "example.org",
     alias: "www.example.org",
+    routes: ["example.org"],
   });
   assert.equal(aliasOf("www.example.org"), "example.org");
 });
 
-test('the switch takes "true" or nothing: any other word is refused, not read as off', () => {
+test("the other name is never routed: the redirect rule answers it", () => {
+  for (const site of ["www.example.org", "example.org"]) {
+    for (const PROD_PUBLIC of ["", "true"]) {
+      const hosts = siteHosts({ ...REHEARSAL, PROD_SITE_HOST: site, PROD_PUBLIC });
+      assert.ok(!hosts.routes.includes(hosts.alias));
+      assert.ok(hosts.routes.includes(site));
+    }
+  }
+});
+
+test('PROD_PUBLIC takes "true" or nothing: any other word is refused, not read as off', () => {
   for (const word of ["yes", "TRUE", "1", "false"]) {
     assert.throws(
-      () =>
-        siteHosts({
-          PROD_SITE_HOST: "www.example.org",
-          PROD_REHEARSAL_HOST: "next.example.org",
-          PROD_ATTACH_DOMAINS: word,
-        }),
-      /PROD_ATTACH_DOMAINS is "true" from switch day on/,
+      () => siteHosts({ ...REHEARSAL, PROD_PUBLIC: word }),
+      /PROD_PUBLIC is "true" from switch day on/,
     );
   }
 });
@@ -79,13 +87,13 @@ test("a host is a lowercase name alone, and the rehearsal never takes a public o
     "",
   ]) {
     assert.throws(
-      () => siteHosts({ PROD_SITE_HOST: host, PROD_ATTACH_DOMAINS: "true" }),
+      () => siteHosts({ PROD_SITE_HOST: host, PROD_PUBLIC: "true" }),
       /PROD_SITE_HOST (must be a host name alone|is not set)/,
       host,
     );
   }
   assert.throws(
-    () => siteHosts({ PROD_SITE_HOST: "www.org", PROD_ATTACH_DOMAINS: "true" }),
+    () => siteHosts({ PROD_SITE_HOST: "www.org", PROD_PUBLIC: "true" }),
     /must be a domain or its www host/,
   );
   assert.throws(
@@ -96,6 +104,12 @@ test("a host is a lowercase name alone, and the rehearsal never takes a public o
     assert.throws(
       () => siteHosts({ PROD_SITE_HOST: "www.example.org", PROD_REHEARSAL_HOST: rehearsal }),
       /another host than the public ones/,
+    );
+  }
+  for (const rehearsal of ["next.example.com", "nextexample.org"]) {
+    assert.throws(
+      () => siteHosts({ PROD_SITE_HOST: "www.example.org", PROD_REHEARSAL_HOST: rehearsal }),
+      /PROD_REHEARSAL_HOST must be in example\.org/,
     );
   }
 });
@@ -112,10 +126,7 @@ test("never a host the staging Worker holds, whether rehearsal or public", () =>
     /staging\.auditionscitoyennes\.com is the staging Worker's/,
   );
   assert.throws(
-    () =>
-      siteHosts({ PROD_SITE_HOST: "www.example.org", PROD_ATTACH_DOMAINS: "true" }, [
-        "example.org",
-      ]),
+    () => siteHosts({ PROD_SITE_HOST: "www.example.org", PROD_PUBLIC: "true" }, ["example.org"]),
     /example\.org is the staging Worker's/,
   );
   assert.deepEqual(
@@ -182,21 +193,92 @@ test("the production Worker's settings: the repository's pass, a file without th
   }
 });
 
-test("the command: key=value lines for GITHUB_OUTPUT, or one error line and exit 1", () => {
+test("the deploy's config: the commit's settings, with a route per host and nothing else", () => {
+  const text = readFileSync(WRANGLER, "utf8");
+  const before = jsonc(text) as { env: { production: Record<string, unknown> } };
+  const hosts = ["www.example.org", "next.example.org"];
+  const after = JSON.parse(routedConfig(text, hosts, ZONE)) as typeof before;
+  assert.deepEqual(after.env.production.routes, [
+    { pattern: "www.example.org/*", zone_id: ZONE },
+    { pattern: "next.example.org/*", zone_id: ZONE },
+  ]);
+  after.env.production.routes = [];
+  assert.deepEqual(after, before);
+
+  for (const zone of ["", "0123", "0123456789ABCDEF0123456789ABCDEF", `${ZONE}0`]) {
+    assert.throws(() => routedConfig(text, hosts, zone), /PROD_CLOUDFLARE_ZONE_ID is not set/);
+  }
+  assert.throws(() => routedConfig(text, [], ZONE), /no host to route/);
+  assert.throws(() => routedConfig(text, ["*"], ZONE), /each host of ROUTES must be a host name/);
+  assert.throws(() => routedConfig("{}", hosts, ZONE), /no production Worker settings/);
+});
+
+test("production takes no custom domain: wrangler replaces or removes nothing for a route", () => {
+  const workflow = readFileSync(
+    fileURLToPath(new URL("../../.github/workflows/deploy-production.yml", import.meta.url)),
+    "utf8",
+  );
+  for (const word of ["--domain", "--route", "custom_domain"]) {
+    assert.ok(!workflow.includes(word), word);
+  }
+  const routed = JSON.parse(
+    routedConfig(readFileSync(WRANGLER, "utf8"), ["www.example.org"], ZONE),
+  ) as { env: { production: unknown } };
+  assert.ok(!JSON.stringify(routed.env.production).includes("custom_domain"));
+});
+
+test("the hosts command: key=value lines for GITHUB_OUTPUT, or one error line and exit 1", () => {
   const run = (env: Record<string, string>) =>
     spawnSync(process.execPath, ["--import", "tsx", SCRIPT, "hosts", WRANGLER], {
       encoding: "utf8",
-      env: { ...process.env, PROD_ATTACH_DOMAINS: "", PROD_REHEARSAL_HOST: "", ...env },
+      env: { ...process.env, PROD_PUBLIC: "", PROD_REHEARSAL_HOST: "", ...env },
     });
-  const ok = run({ PROD_SITE_HOST: "www.example.org", PROD_ATTACH_DOMAINS: "true" });
+  const ok = run(REHEARSAL);
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   assert.equal(
     ok.stdout,
-    "host=www.example.org\norigin=https://www.example.org\ndomains=www.example.org example.org\nalias=example.org\n",
+    [
+      "host=next.example.org",
+      "origin=https://next.example.org",
+      "public=",
+      "public_host=www.example.org",
+      "alias=example.org",
+      "routes=www.example.org next.example.org",
+      "edge=staging.auditionscitoyennes.com",
+      "",
+    ].join("\n"),
   );
   const refused = run({ PROD_SITE_HOST: "www.example.org" });
   assert.equal(refused.status, 1);
   assert.equal(refused.stdout, "::error::PROD_REHEARSAL_HOST is not set (docs/production.md)\n");
+});
+
+test("the config command: writes the file, or one error line, exit 1 and no file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ac-site-test-"));
+  try {
+    const out = join(dir, "wrangler.production.json");
+    const run = (zone: string) =>
+      spawnSync(process.execPath, ["--import", "tsx", SCRIPT, "config", WRANGLER, out], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ROUTES: "www.example.org next.example.org",
+          PROD_CLOUDFLARE_ZONE_ID: zone,
+        },
+      });
+    const refused = run("");
+    assert.equal(refused.status, 1);
+    assert.match(refused.stdout, /^::error::PROD_CLOUDFLARE_ZONE_ID is not set[^\n]*\n$/);
+    assert.ok(!existsSync(out));
+    const ok = run(ZONE);
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    assert.equal(
+      readFileSync(out, "utf8"),
+      routedConfig(readFileSync(WRANGLER, "utf8"), ["www.example.org", "next.example.org"], ZONE),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the worker command: one line and exit 0, or one error line and exit 1", () => {
