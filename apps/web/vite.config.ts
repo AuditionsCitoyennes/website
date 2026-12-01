@@ -212,3 +212,5 @@ export default defineConfig(({ command, mode }) => ({
     port: Number(process.env.PORT) || 5173,
   },
 }));
+
+// Test of the preview deploy: this line is not for merging.
