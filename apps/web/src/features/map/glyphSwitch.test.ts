@@ -162,8 +162,8 @@ test("a held tile goes even when the wait fails, and a map without its own hook 
   await gate("1/0/0.pbf", TILE_REQUEST);
   assert.deepEqual(seen, ["1/0/0.pbf"]);
 
-  // No hook of its own (the lid's hidden map): `undefined`, which Mapbox
-  // reads as "the URL as it is", at once or after the wait.
+  // No hook of its own: `undefined`, which Mapbox reads as "the URL as it is",
+  // at once or after the wait.
   const bare = tilesAfterFont(() => Promise.resolve());
   assert.equal(bare("style.json", "Style"), undefined);
   assert.equal(await bare("1/0/0.pbf", TILE_REQUEST), undefined);

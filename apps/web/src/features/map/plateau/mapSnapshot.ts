@@ -3,6 +3,7 @@ import { cameraOver } from "./lidMapSwitch";
 import { settleAndGrab, uniformSample, type Shot, type ShotEnd, type ShotIO } from "./lidShot";
 import { lidTier, shotPixels, type LidTier } from "./lidTier";
 import { labelGlyphOptions, labelTileGate } from "../labelFont";
+import { withSiteReferrer } from "../siteReferrer";
 import { nativePixelRatio, screenPerMapPixel } from "../pixelRatio";
 
 // One persistent HIDDEN Mapbox map used to snapshot the basemap for the plateau's
@@ -153,9 +154,12 @@ export class SnapshotManager {
       projection: "mercator",
       // The main map's labels (labelFont.ts): the picture shows the letters the
       // map shows, and its tiles wait for the labels' font as the map's do
-      // (labelFont.ts; awaited by mapbox, typed as sync: one cast).
+      // (labelFont.ts; awaited by mapbox, typed as sync: one cast). Its requests
+      // name the site as the map's do (siteReferrer.ts).
       ...labelGlyphOptions(),
-      transformRequest: labelTileGate() as unknown as mapboxgl.MapOptions["transformRequest"],
+      transformRequest: labelTileGate(
+        withSiteReferrer(),
+      ) as unknown as mapboxgl.MapOptions["transformRequest"],
       // Created on its first shot's rectangle: the tiles it asks for from its
       // first frame are that shot's, not the world's. As a centre and a zoom
       // (lidMapSwitch.ts cameraOver), not as `bounds` with a padding: Mapbox

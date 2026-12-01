@@ -32,8 +32,9 @@
   Strict-Transport-Security: max-age=86400
 
 # A witness's link holds their token in its path: the page sends no referrer
-# at all (the rule of `/*` is taken off, then this one set), and stays out of
-# search engines.
+# (the rule of `/*` is taken off, then this one set), and stays out of search
+# engines. A map shown later in the same visit names the site to Mapbox, its
+# origin alone (src/features/map/siteReferrer.ts).
 /verifier/*
   ! Referrer-Policy
   Referrer-Policy: no-referrer
