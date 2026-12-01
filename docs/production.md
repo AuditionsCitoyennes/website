@@ -27,8 +27,8 @@ runs by hand only (Actions → **Deploy production** → Run workflow, branch
 
 | Input | Default | What it does |
 |---|---|---|
-| `target` | `both` | `api`, `site` or `both` (the API first, then the site) |
-| `commit` | empty | A commit of `dev`'s history (7 to 40 hex characters), from the one that brought this workflow on. Empty: the commit staging runs |
+| `target` | `both` | `api`, `site` or `both` (the API first, then the site); `check` asks the site as it answers now and deploys nothing |
+| `commit` | empty | For `check`: the commit the site must serve (empty: any, and the summary says which). Else a commit of `dev`'s history (7 to 40 hex characters), from the one that brought this workflow on. Empty: the commit staging runs |
 | `api_image` | empty | API rollback: the commit SHA an image of production's registry is tagged with. No build |
 | `worker_version` | empty | Site rollback: a version id of the production Worker, made current again. No build |
 
@@ -64,12 +64,18 @@ with a file that has none deploys the top level's, staging's host included.
    noindex, or lacks the Supabase and Mapbox settings. The outline build is
    added after.
 4. `site`, environment `production`: `wrangler deploy --env production`
-   (Worker `auditions-production`, `apps/web/wrangler.jsonc`), then checks the
-   site **as any visitor, without any Access pass**: the pages answer 200 with
-   the app, no `X-Robots-Tag` on them, `/api/health` and a database read
-   through the Worker, the API's `WEB_ORIGIN` equal to this site's origin,
-   no `/api/outbox`, and after the switch the other name redirecting with its
-   path. Its summary gives the Worker version it made current.
+   (Worker `auditions-production`, `apps/web/wrangler.jsonc` with production's
+   routes added), then `scripts/deploy/checkProductionSite.sh` asks the site
+   **as any visitor, without any Access pass**: it serves this commit
+   (`/version.json`, which the deploy adds to the files, and the built page
+   byte for byte), no `X-Robots-Tag`, plain http sent to https, `/api/health`
+   and a database read through the Worker, the API's `WEB_ORIGIN` equal to
+   this site's origin, no `/api/outbox`, and once public the other name
+   redirecting with its path. Its summary says whether the site is **prepared,
+   not live**, the rehearsal host live, or **public**, and gives the Worker
+   version it made current.
+5. `check` (`target: check` only), no secret, no approval: the same script,
+   after a record's cloud was turned. It does not wait for a deploy under way.
 
 With `target: both` you approve twice: the API job, then the site job once
 the API is up. The site job does not run if the API job failed.
@@ -81,32 +87,82 @@ lockfile, so the image holds what staging's held.
 
 ## Hosts and the switch
 
-Three repository variables say where the site answers.
+Production is served by the Worker's **routes** only: `www.auditionscitoyennes.com/*`
+and `<rehearsal host>/*`. A route runs the Worker for a host whose DNS record
+Cloudflare **proxies** (orange cloud); while the record is **DNS only** (grey
+cloud) it does nothing for visitors, who reach the record's target. So the
+deploy prepares, and the record's cloud is the switch: grey to orange, the new
+site; orange to grey, the previous one. Each way takes about five minutes (the
+time DNS resolvers keep an answer), during which some visitors reach one site
+and some the other: both use the same database.
+
+No job and no key of this workflow creates, changes or deletes a DNS record
+(the Cloudflare token has no DNS permission). A custom domain would: none is
+used, and Cloudflare refuses one on a name that has a `CNAME`.
+
+Four repository variables:
 
 | Variable | Value | |
 |---|---|---|
 | `PROD_SITE_HOST` | `www.auditionscitoyennes.com` (recommended) | The public host: the bare domain or its `www` name, nothing else |
-| `PROD_REHEARSAL_HOST` | e.g. `next.auditionscitoyennes.com` | A host of the same zone that serves nothing yet, for the rehearsal |
-| `PROD_ATTACH_DOMAINS` | not set until switch day, then `true` | **The switch** |
+| `PROD_REHEARSAL_HOST` | e.g. `next.auditionscitoyennes.com` | A host of the same zone, one label deep, for the rehearsal |
+| `PROD_CLOUDFLARE_ZONE_ID` | The zone's id | Cloudflare → `auditionscitoyennes.com` → Overview → API → Zone ID (not a secret). With it on each route, wrangler does not look the zone up |
+| `PROD_PUBLIC` | not set until switch day, then `true` | Where the site must answer |
 
 `www` as the public host, with the bare domain redirecting to it (path and
 query kept): it is the address the previous site uses today (its bare domain
 already redirects to `www`), the one in the emails and links already sent and
 in search results, and a browser keeps a site's sign-in per address, so admins
 stay on the address they know. Choosing the bare domain instead is the same
-variable with the other value; the workflow then redirects `www`.
+variable with the other value; the rule below then redirects `www`.
 
-`PROD_ATTACH_DOMAINS` not set: the Worker takes the rehearsal host only, and the
-API's `WEB_ORIGIN` and `PUBLIC_APP_URL` (the links in emails) are the
-rehearsal host's. `true`: the Worker takes the public host and its other name,
-the rehearsal host is detached, and the API is set to the public host. Any
-other value stops the run. The API and the site must be deployed with the same
-value: the site job checks that the API's `WEB_ORIGIN` is its own origin.
+**`PROD_PUBLIC`** chooses the API's `WEB_ORIGIN` and `PUBLIC_APP_URL` (the
+links in emails) and what the checks require; it changes no route.
 
-**A deploy with `PROD_ATTACH_DOMAINS=true` is the DNS switch.** wrangler, run
-by a workflow, replaces DNS records of the same name (the previous site's) and
-gives the names to the Worker at once. Nothing else is needed on the day, and
-nothing should flip it before the day.
+- *Not set*: the rehearsal host. A deploy accepts that its record is still
+  grey, as a warning and the summary « prepared, not live »; `target: check`
+  does not. If the public host is proxied, every run stops at `plan`: a site
+  that is public is never deployed as a rehearsal.
+- *`true`*: the public host, always required live: a run that finds the
+  previous site, another commit or no redirect fails.
+
+Any other value stops the run. The API and the site must run with the same
+value: the check compares the API's `WEB_ORIGIN` with the site's origin.
+
+The routes are the same in both, the rehearsal host's included: publishing a
+Worker's routes may remove those no longer named. It means the version walked
+at the rehearsal host is the one the public names get, without a deploy on the
+day. While `PROD_PUBLIC` is set and `www` still grey, the rehearsal host keeps
+serving the site (its API calls are on its own origin), but emails link to
+`www`: a `/verifier/…` link opens the previous site, which acts on the same
+rows; an approval's `/reset-password` link too. Hence both in one sitting.
+
+The bare domain has no route: the redirect rule answers it, before any Worker.
+Were the rule missing, an orange bare record would reach the previous site's
+own redirect to `www` for as long as that site holds the name, where a route
+would serve a second copy of the site on an origin the sign-in does not know.
+The check requires the rule's own answer (301 or 308, not through Vercel).
+
+`server: cloudflare` and `cf-ray` prove nothing here: a proxied record without
+a route reaches the previous site through Cloudflare, with both headers. And
+the previous site answers 200 and its page on every path, `/api/health`
+included. What tells the Worker is `/version.json` and the API's JSON.
+
+**The certificate** must cover the names before their cloud turns orange. Zone
+→ **SSL/TLS → Edge Certificates**: a *Universal* certificate, *Active*, hosts
+`auditionscitoyennes.com` and `*.auditionscitoyennes.com` (it covers names one
+label deep). If it is missing or pending, leave the clouds grey: turn Universal
+SSL on there and wait until it is active. No `CAA` record is needed; if the
+bare domain ever gets one, it must allow Cloudflare's authorities. From your
+machine, grey as it is (the address is one the staging host resolves to):
+
+```bash
+ip=$(dig +short staging.auditionscitoyennes.com A | head -1)
+curl -s -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' \
+  --resolve "www.auditionscitoyennes.com:443:$ip" https://www.auditionscitoyennes.com/
+```
+
+`200 0`: Cloudflare already presents a valid certificate for the name.
 
 The redirect of the other name is a Cloudflare rule, set once before switch
 day (zone `auditionscitoyennes.com` → **Rules → Redirect Rules → Create
@@ -119,8 +175,8 @@ rule**):
   Status code **301**, **Preserve query string** on
 
 (With the bare domain as the public host: hostname `www.auditionscitoyennes.com`,
-target `https://auditionscitoyennes.com`.) It applies only once the name points
-at Cloudflare, so it changes nothing before the switch.
+target `https://auditionscitoyennes.com`.) It applies only to a proxied name,
+so it changes nothing before the switch.
 
 ## Accounts and keys
 
@@ -200,10 +256,17 @@ automated session working with someone's access. Beyond that, a Cloudflare
 account of its own for staging (with a zone of its own, its Worker, its
 previews and its Access gate) would leave production's token alone in this one.
 
-In the dashboard, once: **Always Use HTTPS** on, and no script injection on
-the zone (Rocket Loader, automatic Web Analytics, JavaScript detections off).
-The redirect rule of [Hosts and the switch](#hosts-and-the-switch). Access
-stays on the preview addresses (docs/staging.md, The gate).
+It needs nothing more: no DNS permission (no job touches a record) and no Zone
+Read (the zone's id is given).
+
+In the dashboard, once: **SSL/TLS → Overview**, mode **Full (strict)** (never
+*Flexible*: while a proxied record still reaches the previous site, it would
+loop on its redirect to https); **SSL/TLS → Edge Certificates**, the certificate of
+[Hosts and the switch](#hosts-and-the-switch) and **Always Use HTTPS** on (the
+check requires it); no script injection on the zone (Rocket Loader, automatic
+Web Analytics, JavaScript detections, Email Address Obfuscation off: the check
+compares the page byte for byte). The redirect rule of the same section.
+Access stays on the preview addresses (docs/staging.md, The gate).
 
 A rate-limiting rule in front of the API, before launch (**Security → WAF →
 Rate limiting rules → Create rule**):
@@ -221,7 +284,10 @@ reads); this rule stops a flood before it costs a Worker request.
 
 **Workers Paid** before launch: the free plan stops serving the account's
 Workers at 100,000 requests a day, staging's included. Then, in
-**Notifications**, an alert on the Workers usage of the account.
+**Notifications**, an alert on the Workers usage of the account. A route has a
+mode for that limit (zone → **Workers Routes** → the route → Edit, request
+limit failure mode): set each production route to **Fail closed**. With *Fail open*, requests past the limit go to the
+record's target, which is the previous site until After switch day, step 2.
 
 ### Mapbox
 
@@ -262,7 +328,8 @@ is public anyway.
 | Variable | Needed | What |
 |---|---|---|
 | `PROD_SITE_HOST`, `PROD_REHEARSAL_HOST` | yes | [Hosts and the switch](#hosts-and-the-switch) |
-| `PROD_ATTACH_DOMAINS` | switch day | Not set until then: [Hosts and the switch](#hosts-and-the-switch) |
+| `PROD_CLOUDFLARE_ZONE_ID` | yes | The zone `auditionscitoyennes.com`'s id: [Hosts and the switch](#hosts-and-the-switch) |
+| `PROD_PUBLIC` | switch day | Not set until then: [Hosts and the switch](#hosts-and-the-switch) |
 | `PROD_SCW_PROJECT_ID` | yes | Scaleway → `auditions-citoyennes-prod` → Project settings |
 | `PROD_SCW_REGISTRY_NAMESPACE` | yes | e.g. `auditions-citoyennes-prod` (unique across Scaleway) |
 | `PROD_SUPABASE_PUBLISHABLE_KEY` | yes | The live project's publishable key |
@@ -359,21 +426,42 @@ Before: the environment `staging` takes the branch `dev` only and holds every
 `STAGING_*` secret, none outside it (docs/staging.md, The GitHub environment:
 its commands check both), the database migrations meant for the live project
 are on it, staging was walked on the commit, every `PROD_*` name above is set
-but `PROD_ATTACH_DOMAINS`, and in Supabase → **Authentication → URL
+but `PROD_PUBLIC`, the zone's settings of [Cloudflare](#cloudflare) and the
+redirect rule are in place, and in Supabase → **Authentication → URL
 Configuration → Redirect URLs** the rehearsal host's three pages are added,
 exact: `https://<rehearsal host>/admin`, `/auth` and `/reset-password`. Read
-and note the current values first. In Cloudflare → DNS, give the rehearsal host a
-placeholder record of the public names' kind: a `CNAME` to the same target as
-`www`, DNS only (grey cloud). The first site deploy must replace it, as the
-switch replaces the public names' records: the rehearsal proves that with
-production's token.
+and note the current values first.
+
+The rehearsal host gets a record of the public names' kind, so that its cloud
+is turned as theirs will be:
+
+- If it is a custom domain of the Worker (Cloudflare → Workers & Pages →
+  `auditions-production` → **Settings → Domains & Routes**), remove it there;
+  its record then leaves DNS → Records.
+- At once (a resolver that asked in between keeps « no such name » for up to
+  30 minutes): DNS → Records → Add record, `CNAME`, name `next`, the same
+  target as `www`, **DNS only** (grey), TTL Auto.
 
 1. Run the workflow, `target: api`. Approve. The summary gives the URL:
    `gh variable set PROD_API_ORIGIN --body <url>`.
-2. Run it, `target: site`. Approve. Cloudflare replaces the placeholder with
-   the Worker's record and makes its certificate; the check waits for it.
-   Then in Cloudflare → DNS the placeholder is gone, and the host answers from
-   the Worker.
+2. The routes, and the cloud:
+   1. Run it, `target: site`. Approve. Green, with the warning « prepared, not
+      live » and a summary titled the same; had it said live, the host is
+      still a custom domain: start again above. Cloudflare →
+      `auditions-production` → Settings → Domains & Routes lists two routes,
+      `www.auditionscitoyennes.com/*` and `<rehearsal host>/*`, and no custom
+      domain; DNS → Records is as it was. The summary's « at Cloudflare's
+      edge » lines say whether the edge already runs the routes for grey
+      names: note it, the same lines will tell about `www`.
+   2. Each route to **Fail closed** ([Cloudflare](#cloudflare)).
+   3. DNS → Records → the rehearsal host: orange. Wait 5 minutes, then run
+      `target: check`. Green, « rehearsal host live », the commit deployed.
+   4. The way back: grey. Wait 5 minutes: `curl -sI https://<rehearsal host>/`
+      fails on TLS (the previous host does not know that name), and
+      `target: check` is red, « gives no answer ». Then orange again, wait,
+      `check` green.
+   5. `target: site` once more on the same commit, approve: green and live, the
+      two routes still there, still *Fail closed*.
 3. Walk it, in a private window: the home page, the map down to a place, an
    audition, the « Témoigner » form with your own address (the email arrives,
    its link opens the rehearsal host and validates), sign-in by password and
@@ -384,7 +472,7 @@ production's token.
    `target: api` with `api_image` = the first deploy's commit, and
    `target: site` with `worker_version` = the first deploy's version (its
    summary gives it; see [Rollback](#rollback)). Both green, then deploy
-   forward again.
+   forward again. The routes are the same after each.
 
 5. The cutover SQL, on staging. Staging runs no previous site: its database
    takes the file now, and keeps it. Supabase, **staging** project → **SQL
@@ -461,52 +549,79 @@ staging first), so that its approvals follow the same rules as the new admin's.
 
 **3. The rehearsal is green on the commit you deploy** (above), the
 cutover SQL included on staging, and the « Database from scratch » run of
-that commit is green (it runs `npm run db:check -- cutover`).
+that commit is green (it runs `npm run db:check -- cutover`). That commit's
+site is the last one deployed: the switch makes the Worker's current version
+public as it is. A `target: check` with that `commit` is green, and its summary
+says, for `www` at Cloudflare's edge, what the rehearsal host's line said at
+its own first deploy. The certificate is active (the two lines of
+[Hosts and the switch](#hosts-and-the-switch)).
 
 **4. Note the DNS records.** Cloudflare → DNS → Records: write down every
 record of `auditionscitoyennes.com` and of `www` that the previous site uses
-(`A`, `AAAA` and `CNAME`), each with its value, its proxy status (grey or
-orange cloud) and its TTL. They are the way back. The rehearsal only proved
-the replacement of a `CNAME`; the bare domain's address records are replaced
-for the first time here.
+(`A`, `AAAA` and `CNAME`), each with its value, its proxy status and its TTL
+(*Auto* is 5 minutes; a longer one is set to Auto now). None is deleted or
+edited today: only their cloud turns. Never the `MX`, `TXT`, `resend._domainkey`
+or `send` records: mail does not go through the proxy.
 
-**5. The switch.**
-`gh variable set PROD_ATTACH_DOMAINS --body true`, then run the workflow,
-`target: both`, `commit` = the commit the rehearsal ran (not the default:
-staging may have moved since), and approve both jobs. The site job takes the
-public names from the previous site's records and checks the result.
+**5. The switch.** One sitting, half an hour.
 
-- *Check*: the run is green (the pages without any pass, the API through the
-  Worker with the public origin, the bare domain redirecting with its path).
-  From your machine, `curl -sI https://www.auditionscitoyennes.com/` says
-  `server: cloudflare`. In Cloudflare → DNS, the `MX`, the `TXT` records
-  (SPF, `_dmarc`), `resend._domainkey` and the `send` records are untouched.
-- *Undo, first* (minutes): Cloudflare → Workers & Pages →
-  `auditions-production` → **Settings → Domains & Routes**: remove the two
-  public names, then recreate the records of step 4 exactly as noted (value,
-  proxy status, TTL). Then `gh variable delete PROD_ATTACH_DOMAINS` and run
-  `target: both` with the same `commit`: the Worker returns to the rehearsal
-  host and the API's `WEB_ORIGIN` and email links to it.
-- *If the run stops at the site job's Deploy step*: the domains are attached
-  at the end of that step, so first look at Cloudflare → DNS and at
-  `auditions-production` → Domains & Routes. If either public name moved, use
-  the first undo above. If neither did, the API already serves the public
-  origin: `gh variable delete PROD_ATTACH_DOMAINS`, then `target: api` with the
-  same `commit`.
+1. `gh variable set PROD_PUBLIC --body true`.
+2. Run the workflow, `target: api`, `commit` = the rehearsal's (not the
+   default: staging may have moved since). Approve. *Check*: green. The site
+   job does not run: there is nothing to deploy. Until 3, a `check` is red.
+3. DNS → Records → `www`: grey to orange. Its route exists (step 3): without
+   one, an orange `www` would be the previous site through Cloudflare.
+   *Check*: wait 5 minutes, then `target: check`, `commit` = the same: it gets
+   as far as « … is live, but https://auditionscitoyennes.com answers » the
+   previous site's 307. « the previous site answers » instead: wait, run it
+   again; still there, undo.
+4. DNS → Records → `auditionscitoyennes.com` (its `A` record, and `AAAA` if
+   any): grey to orange. Until then it redirects to `www` by the previous site.
+   *Check*: wait 5 minutes, then `target: check` with the same `commit`: green,
+   « public ». In DNS → Records, `MX`, `TXT`, `resend._domainkey` and `send`
+   are as they were.
+
+- *Undo* (at any point, minutes):
+  1. DNS → Records: `www` back to grey, then the bare domain's.
+  2. Wait 5 minutes: `curl -s https://www.auditionscitoyennes.com/version.json`
+     is a page, not `{"commit":…}`.
+  3. `gh variable delete PROD_PUBLIC`.
+  4. `target: api`, the same `commit`: the API's origin and the links of the
+     emails are the rehearsal host's again. `plan` refuses it while `www` is
+     still seen proxied.
+  5. `target: check`: green, « rehearsal host live », and it says `www` is not
+     this site.
+
+  The routes stay: they do nothing behind a grey cloud, and the next try starts
+  at 1. The browser of someone who came by the bare domain may keep its
+  permanent redirect to `www`: harmless, both sites answer there. Links mailed
+  in between name `www` and work on both. The new site's HSTS rule lasts a day,
+  and the previous site's own is longer: both are https.
+
+The undo works while the previous site's host still holds the two names and a
+valid certificate for them. Behind the proxy it may be unable to renew that
+certificate (the proof it asks for reaches the Worker): an undo weeks later first reads its
+expiry, in mid-January 2027 for the ones of this autumn. Past it, visitors meet
+certificate errors for the minutes the renewal takes once grey:
+
+```bash
+openssl s_client -connect <the CNAME target of www>:443 \
+  -servername www.auditionscitoyennes.com < /dev/null 2> /dev/null | openssl x509 -noout -enddate
+```
 
 Both sites use the same database, so nothing written on either side during
 the switch is lost or needs merging.
 
-**6. Stop the previous site.** In Vercel → the project → Settings →
-**Domains**: remove both names, so it no longer answers on them. Its own
-`*.vercel.app` address still serves it: put it behind **Deployment
-Protection** where the plan allows, else it stays until the project is
-deleted (the last step). Tabs already open on it keep talking to the database
-until the cutover SQL.
+**6. The previous site's own address.** In Vercel, its `*.vercel.app` address
+still serves it: put it behind **Deployment Protection** where the plan allows,
+for that address only, else it stays until the project is deleted (After switch
+day). Leave the two public names among the project's Domains, whatever warning
+Vercel shows there: they are the undo of step 5. Tabs already open on the
+previous site keep talking to the database until the cutover SQL.
 
-- *Check*: Vercel lists no domain for the project; the public names answer
-  from Cloudflare only (step 5).
-- *Undo*: add the domains back (with step 5's undo).
+- *Check*: `target: check` still green; the project's Domains still list both
+  names.
+- *Undo*: the protection off.
 
 **7. Supabase Auth.** Authentication → **URL Configuration**: *Site URL* =
 `https://www.auditionscitoyennes.com`; *Redirect URLs* = exactly the public
@@ -529,9 +644,9 @@ table) go in the same visit.
 access to the data; the new site does not notice (its pages go through the
 API, which uses the service role), the previous site's pages stop.
 
-- *Before*: step 6 is done (the public names no longer reach the previous
-  site; what still reaches it, its own `*.vercel.app` address or an open tab,
-  stops reading here), the API's `/health` asked with the proxy's secret says
+- *Before*: `target: check` is green, « public » (both public names are proxied
+  and answered by the new site; what still reaches the previous one, its own
+  `*.vercel.app` address or an open tab, stops reading here), the API's `/health` asked with the proxy's secret says
   `serviceRole: true` (the deploy checks it), staging took the file at the
   rehearsal, and the live project's try (The rehearsal, step 6) answered its
   expected message after the last migration applied there.
@@ -553,7 +668,7 @@ API, which uses the service role), the previous site's pages stop.
   `supabase/cutover/20990101000000_tighten_policies_apply_on_cutover_undo.sql`:
   the previous site's access comes back as before. To bring the previous
   site back after this step: step 10's undo if it is done, then this one,
-  then step 7's, step 6's and step 5's, in that order.
+  then step 7's, step 6's and step 5's (the clouds back to grey), in that order.
 
 **10. The previous site's functions.** Supabase, live project → **Edge
 Functions**: delete `handle-registration`, `send-verification-email` and
@@ -587,20 +702,31 @@ has run for a calm period without needing one.
    new function to everyone, and no default privilege of the schema takes
    that back (`npm run db:check -- grants` fails on a function it does not
    list).
-2. **Delete the Vercel project** of the previous site.
-3. **The signing keys.** Supabase → Project Settings → **JWT Keys**: make the
+2. **The public records stop naming the previous host**, so that nothing
+   depends on it. `target: check` green first. In DNS → Records, edit in place,
+   never delete and add (a name that is missing for a moment is kept as missing
+   for up to 30 minutes): the bare domain's `A` record, value `192.0.2.1` (an
+   address that is nobody's: the redirect rule answers before any origin); an
+   `AAAA` record of the previous host, if any, deleted; `www`'s `CNAME`, target
+   `auditionscitoyennes.com`. All stay **proxied** (orange). `target: check`
+   green after each. From then on a grey cloud is an outage, no longer an undo,
+   and the bare domain depends on the redirect rule alone. *Undo*: the values
+   noted on switch day, step 4.
+3. **Delete the Vercel project** of the previous site, its Domains first.
+4. **The signing keys.** Supabase → Project Settings → **JWT Keys**: make the
    asymmetric key the current one; wait an hour (the JWT expiry), so that the
    tokens signed with the legacy secret have expired; then
    `gh variable set PROD_JWT_ALGS --body ES256` and run `target: api`; then
    revoke the legacy JWT secret, and in **API Keys** disable the legacy `anon`
    and `service_role` keys. Signed-in people may have to sign in again.
-4. **HSTS.** A pull request raises `Strict-Transport-Security` in
+5. **HSTS.** A pull request raises `Strict-Transport-Security` in
    `apps/web/public/_headers` to `max-age=15552000; includeSubDomains` (six
    months, every name of the zone, staging's included, served over HTTPS
    only). A browser keeps the rule for that long whatever is deployed later:
    it is the last step for that reason.
-5. **The rehearsal host**: its DNS record if any is left, and its Redirect
-   URLs if any.
+6. **The rehearsal host**: `gh variable delete PROD_REHEARSAL_HOST`, a site
+   deploy, then its route if still listed (Domains & Routes), its DNS record,
+   and its Redirect URLs if any.
 
 ## Rollback
 
@@ -617,10 +743,19 @@ with the public key, which then reads nothing.
 **Site.** Run it, `target: site`, `worker_version` = a version id (each site
 deploy's summary gives the one it made current; also Cloudflare → Workers &
 Pages → `auditions-production` → **Deployments**). That version comes back
-whole: its files, its code, its `API_ORIGIN` and its secret. The custom
-domains do not change with it. A version from before a rotation of the proxy
+whole: its files, its code, its `API_ORIGIN` and its secret. The routes do not
+change with it, and the same check runs (the summary says the commit it serves;
+versions from before `/version.json` name none, a warning). A version from before a rotation of the proxy
 secret holds the old one, and `/api` then answers 403: roll back no further
 than the last rotation.
+
+**A site deploy that stops at its Deploy step**: wrangler makes the new version
+current first, then publishes the routes. So the version may be live: read
+`auditions-production` → Deployments and Settings → Domains & Routes. The routes
+all there: run `target: check`. A route missing while its record is orange: the
+host is the previous site's again (After switch day, step 2 done: an error page);
+zone → **Workers Routes → Add route**, `<host>/*`, Worker `auditions-production`,
+then `target: check`.
 
 **Both**: `target: both` with both inputs. **Forward again**: run with no
 input (staging's commit) or with the commit.
@@ -723,5 +858,7 @@ Each morning:
 - The nightly backup green (Actions → Backup).
 
 Once: an uptime monitor outside GitHub on
-`https://www.auditionscitoyennes.com/api/places/facets` every few minutes. It
-goes through the Worker and reads the database; `/api/health` does neither.
+`https://www.auditionscitoyennes.com/api/places/facets` every few minutes, which
+looks for `"themes"` in the answer (a page with the status 200 is the previous
+site, or the app without its API). It reads the database through the Worker;
+`/api/health` does not read it.
