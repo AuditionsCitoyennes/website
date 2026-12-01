@@ -56,8 +56,9 @@ environment and prewarms that read at boot.
 
 Where it is set:
 
-- staging and every PR preview: `.github/workflows/deploy-staging-web.yml`,
-  step « Build », `VITE_ANALYSES: "on"`;
+- staging and every PR preview: `.github/workflows/build-staging-site.yml`
+  (called by `deploy-staging-web.yml` and `preview-build.yml`), step « Build »,
+  `VITE_ANALYSES: "on"`;
 - production: nowhere. Leave it unset.
 
 Build each shape locally, from `apps/web`:
@@ -94,7 +95,8 @@ Either set `VITE_ANALYSES=on` in the production build's environment (nothing
 else changes), or delete the flag:
 
 1. remove `__ANALYSES__` from vite.config.ts and env.d.ts (and
-   `VITE_ANALYSES` from env.d.ts, `.env.example` and the staging workflow);
+   `VITE_ANALYSES` from env.d.ts, `.env.example` and the staging build's
+   workflow);
 2. in the files that read it — `geo-nav/GeoNav.vue`,
    `temoignages/useAnalysesToggle.ts`, `temoignages/TemoignagesExplorer.vue`,
    `app/router/routes.ts`, `support/content.ts` (and its test),

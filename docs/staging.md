@@ -48,8 +48,8 @@ reveal and copy the `default` key (`sb_secret_…`).
 
 In a terminal at the repository's root (`gh secret set` asks for the value
 without echoing it). The secrets go in the GitHub environment `staging`
-(Settings → Environments → `staging`, no branch restriction: the previews of
-pull requests deploy from it too), never at the repository's level:
+(limited to the branch `dev`: The GitHub environment, below), never at the
+repository's level:
 
 ```bash
 gh secret set STAGING_SCW_SECRET_KEY --env staging        # 4. the Scaleway secret key
@@ -63,6 +63,32 @@ is unique across all of Scaleway: if taken, pick another.
 
 Then run the workflow once (Actions → Deploy staging API → Run workflow, branch
 `dev`).
+
+### The GitHub environment
+
+Settings → **Environments → `staging`**:
+
+- **Deployment branches and tags**: *Selected branches and tags*, `dev` only
+  (type *branch*). Only a run on `dev`, which follows a workflow file of `dev`,
+  receives these secrets: a run on another branch or on a pull request that
+  names the environment is refused before its job starts. The previews of pull
+  requests run on `dev` too (Previews, below).
+- No required reviewer: the deploys run on their own.
+
+The same, in a terminal (with an admin's `gh`):
+
+```bash
+gh api -X PUT 'repos/{owner}/{repo}/environments/staging' --input - <<'JSON'
+{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
+JSON
+gh api -X POST 'repos/{owner}/{repo}/environments/staging/deployment-branch-policies' -f name=dev -f type=branch
+gh api 'repos/{owner}/{repo}/environments/staging/deployment-branch-policies' --jq '.branch_policies[].name'   # dev, alone
+gh secret list                  # the repository's own: no STAGING_* name
+gh secret list --env staging    # all of them are here
+```
+
+What guards these secrets is then what guards `dev`: its protection (a pull
+request, the required checks) and who may merge into it.
 
 ### Supabase Auth's emails (sign-up, password…)
 
@@ -83,10 +109,10 @@ all go to the outbox.
 `.github/workflows/deploy-staging-web.yml` builds the web app for staging and
 puts it on Cloudflare Workers (`apps/web/wrangler.jsonc`, Worker
 `auditions-staging`): every merge into `dev` that touches it goes to
-https://staging.auditionscitoyennes.com, every pull request gets its own
-preview, `pr-<number>-auditions-staging.<account>.workers.dev`, linked from the
-pull request's checks as « Staging preview » (not Dependabot's: they get no
-secrets).
+https://staging.auditionscitoyennes.com. By hand: Actions → Deploy staging site
+→ Run workflow, branch `dev`. The build is
+`.github/workflows/build-staging-site.yml`, the same for the previews (next
+section).
 
 Cloudflare serves the app's files; only `/api/*` runs the Worker
 (`apps/web/worker/index.ts`), which forwards it to the API on Scaleway. For the
@@ -103,6 +129,52 @@ Each deploy also serves the outline build `apps/web/outlines.lock.json` names,
 under `/map-data/outlines/<build>/` (`scripts/deploy/outlines.sh`, from the
 GitHub release `outlines-<build>`): a build not released fails the deploy, so a
 lock bump waits for its release. See docs/map-outlines.md "Hosting".
+
+### Previews
+
+A pull request that touches the site gets its own preview,
+`pr-<number>-auditions-staging.<account>.workers.dev`, linked from the pull
+request's checks as « Staging preview ». None for a pull request from a fork or
+opened by Dependabot. Two workflows:
+
+1. `.github/workflows/preview-build.yml` (« Build preview »), on the pull
+   request, as its branch has it: the build, no secret, no environment. It
+   leaves the built files as the run's artifact `site`.
+2. `.github/workflows/deploy-preview.yml` (« Deploy preview »), when that run
+   ended well: always `dev`'s own file, on `dev`, in the environment `staging`.
+   It finds the pull request from the event and GitHub's API (the one open pull
+   request of this repository whose head is the commit that was built; none
+   when the head moved on, the newer commit having a run of its own), checks
+   the files (`scripts/deploy/previewTree.ts`), uploads them as a version of
+   the staging Worker with the address above, and checks the site as the
+   staging deploy does (`scripts/deploy/checkStagingSite.sh`).
+
+The second one is listed under Actions, not among the pull request's checks:
+the status « Staging preview » says it is under way, gives the link, or names
+the run that failed.
+
+What to know when a preview is not what you expect:
+
+- The Worker (`apps/web/worker`), its settings (`apps/web/wrangler.jsonc`) and
+  wrangler are `dev`'s. A pull request that changes the first two is previewed
+  with `dev`'s: the status and the run's summary say so. Try such a change with
+  `wrangler dev`, then on staging once merged.
+- A change to « Deploy preview » itself, its scripts included, takes effect
+  once merged.
+- The files are the site's static files: plain files with plain names
+  (letters, digits, `.`, `_`, `-`, `@`; no name starting with a dot), one
+  outline build, at most 20,000 files and 500 MB. `_headers` is the only one
+  wrangler reads, at the root; `_redirects`, `.assetsignore` and the like are
+  refused, so a build that starts to emit one needs `previewTree.ts` to take it
+  first, in `dev`.
+- Two open pull requests of the same branch (two bases) have no preview: the
+  build does not say which one it was for.
+- The artifact is kept a day: to deploy a preview again after that, run « Build
+  preview » again (or push).
+
+In a pull request whose base is not up to date with `dev` (a stacked one, for
+example), GitHub runs the workflow files of the base it has: rebase the base
+first when it holds none of the two files above.
 
 ### Setup (once)
 
@@ -213,7 +285,7 @@ private window on the site must ask for an email.
 | `STAGING_SCW_SECRET_KEY` | Containers and registry of the staging project only | GitHub secret |
 | `STAGING_SUPABASE_SECRET_KEY` | Everything in the **staging** database (fake data) | GitHub secret → the container's secret environment |
 | `STAGING_SEND_EMAIL_HOOK_SECRET` | Sign Auth's emails to the API | Supabase + GitHub secret → the container |
-| `STAGING_CLOUDFLARE_API_TOKEN` | Workers of the account, and Worker routes of `auditionscitoyennes.com` | GitHub secret |
+| `STAGING_CLOUDFLARE_API_TOKEN` | Workers of the account, and Worker routes of `auditionscitoyennes.com` | GitHub secret, in the environment `staging` only |
 | `STAGING_PROXY_SECRET` | Vouch for a visitor's address to the API | GitHub secret → the Worker's and the container's secrets |
 | `STAGING_ACCESS_CLIENT_ID` / `_SECRET` | Pass the gate (the deploys' checks only) | Cloudflare Zero Trust + GitHub secrets |
 

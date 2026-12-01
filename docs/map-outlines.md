@@ -325,8 +325,8 @@ pr-outline-world (the countries' outlines under `ac:contours=fichiers`).
 
 Staging and every pull request's preview serve the locked build themselves,
 same origin, at `/map-data/outlines/<build>/` (the web's default base:
-`VITE_MAP_DATA_BASE` unset). `.github/workflows/deploy-staging-web.yml` runs
-`scripts/deploy/outlines.sh`:
+`VITE_MAP_DATA_BASE` unset). `.github/workflows/build-staging-site.yml`, the
+build both use, runs `scripts/deploy/outlines.sh`:
 
 - `fetch`, before the web build: reads `apps/web/outlines.lock.json` (`build`
   `o<YYYYMMDD>-<n>`, `asset` `outlines-<build>.tar.gz`, `sha256` 64 hex
@@ -338,9 +338,9 @@ same origin, at `/map-data/outlines/<build>/` (the web's default base:
   count against the manifest's `files`, and adds to `dist/_headers`
   `/map-data/*  Cache-Control: public, max-age=31536000, immutable` (a URL
   names its build: a file never changes under it);
-- "Check the site", after the deploy: `root.json` must come back as that
-  build's JSON, `application/json`, immutable, or the deploy fails; it then
-  records compression and the missing-file answer in the run's summary.
+- "Check the site" (`scripts/deploy/checkStagingSite.sh`), after the deploy:
+  `root.json` must come back as that build's JSON, `application/json`,
+  immutable, or the deploy fails; it then records compression and the missing-file answer in the run's summary.
 
 Every miss fails the deploy: a lock missing or malformed, a release or asset
 missing (or GitHub unreachable: the same error), a hash or layout mismatch, a
@@ -478,9 +478,9 @@ falls back (no plateau; the console warning names this section). Either:
 Every lock bump (France now, France and the countries next, the yearly
 rebuild) needs `outlines-<build>` released BEFORE the bump merges: a lock on
 `dev` pointing at a build not released turns every web deploy red, `dev`'s
-pushes and every pull request's preview alike (the lock is under
-`apps/web/**`). A lock-bump PR's own preview stays red until the release
-exists: that red is the gate. Never delete a release a lock on `dev`, or an
+pushes and every pull request's preview build alike (the lock is under
+`apps/web/**`). A lock-bump PR's own « Build preview » stays red until the
+release exists: that red is the gate. Never delete a release a lock on `dev`, or an
 open PR, still points at.
 
 The owner's release, from the build's directory:
