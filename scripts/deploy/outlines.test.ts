@@ -23,7 +23,7 @@ import { gzipSync } from "node:zlib";
 const SCRIPT = fileURLToPath(new URL("./outlines.sh", import.meta.url));
 const BUILD = "o20261101-1";
 const ASSET = `outlines-${BUILD}.tar.gz`;
-// What deploy-staging-web.yml's Build step writes, byte for byte.
+// What build-staging-site.yml's Build step writes, byte for byte.
 const HEADERS = "/*\n  X-Robots-Tag: noindex, nofollow\n";
 const HEADERS_AFTER =
   HEADERS + "\n/map-data/*\n  Cache-Control: public, max-age=31536000, immutable\n";

@@ -181,26 +181,24 @@ the plan's daily sending limit is above what the site may send on a busy day.
 Cloudflare cannot narrow a token to one Worker: this token can change any
 Worker of the account, staging's included, and staging's token
 (`STAGING_CLOUDFLARE_API_TOKEN`) can change the production Worker. Production's
-token is behind the environment's reviewer; staging's is not: the environment
-`staging` gives it to the preview deploy of every pull request opened from a
-branch of this repository (never from a fork), and such a run follows the
-workflow file of the pull request's own branch. So whoever can push a branch
-here can change the production Worker without the production review.
+token is behind the environment's reviewer; staging's has no reviewer and is
+kept to `dev`:
 
-**Decide this before the rehearsal**, one of:
+- the staging site and the previews of pull requests are deployed by `dev`'s
+  own workflow files only (`deploy-staging-web.yml`, `deploy-preview.yml`;
+  docs/staging.md, Previews). A pull request's own run builds its site with no
+  secret;
+- the environment `staging` is limited to the branch `dev` (docs/staging.md,
+  The GitHub environment);
+- `STAGING_CLOUDFLARE_API_TOKEN` is a secret of that environment, and nowhere
+  else.
 
-- *Staging in a Cloudflare account of its own*: a second account with a zone
-  of its own (a staging domain apart; a name under `auditionscitoyennes.com`
-  stays in this zone's account), holding the staging Worker, its previews and
-  its Access gate, and a new `STAGING_CLOUDFLARE_API_TOKEN` for that account.
-  This account then has production's token only.
-- *Previews deployed by dev's own workflow file only* (a change to
-  `.github/workflows/deploy-staging-web.yml`, in a pull request of its own),
-  with the environment `staging` limited to `dev`.
-- *Accepted as it is*, as long as the only ones who can push to this
-  repository are the ones who approve production deploys. Check it again
-  whenever anyone gains write access: a collaborator, a bot, an app, or an
-  automated session working with someone's access.
+So what guards the production Worker from staging's side is the protection of
+the branch `dev`: who may merge into it, and what a merge needs. Read it again
+whenever anyone gains write access: a collaborator, a bot, an app, or an
+automated session working with someone's access. Beyond that, a Cloudflare
+account of its own for staging (with a zone of its own, its Worker, its
+previews and its Access gate) would leave production's token alone in this one.
 
 In the dashboard, once: **Always Use HTTPS** on, and no script injection on
 the zone (Rocket Loader, automatic Web Analytics, JavaScript detections off).
@@ -357,13 +355,14 @@ front of it, the rehearsal's included, and the production build has no
 `noindex`, so a search engine that finds a link may list it. It shows what the
 previous site already shows publicly. It is removed after the switch.
 
-Before: the Cloudflare decision of [Accounts and keys](#cloudflare) is made,
-the database migrations meant for the live project are on it, staging was
-walked on the commit, every `PROD_*` name above is set but
-`PROD_ATTACH_DOMAINS`, and in Supabase → **Authentication → URL Configuration
-→ Redirect URLs** the rehearsal host's three pages are added, exact:
-`https://<rehearsal host>/admin`, `/auth` and `/reset-password`. Read and note
-the current values first. In Cloudflare → DNS, give the rehearsal host a
+Before: the environment `staging` takes the branch `dev` only and holds every
+`STAGING_*` secret, none outside it (docs/staging.md, The GitHub environment:
+its commands check both), the database migrations meant for the live project
+are on it, staging was walked on the commit, every `PROD_*` name above is set
+but `PROD_ATTACH_DOMAINS`, and in Supabase → **Authentication → URL
+Configuration → Redirect URLs** the rehearsal host's three pages are added,
+exact: `https://<rehearsal host>/admin`, `/auth` and `/reset-password`. Read
+and note the current values first. In Cloudflare → DNS, give the rehearsal host a
 placeholder record of the public names' kind: a `CNAME` to the same target as
 `www`, DNS only (grey cloud). The first site deploy must replace it, as the
 switch replaces the public names' records: the rehearsal proves that with

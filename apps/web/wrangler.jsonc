@@ -1,7 +1,8 @@
 // The web app on Cloudflare Workers: its files (dist/, built by
 // `npm run build --workspace=@ac/web`) served by Cloudflare, /api/* through
 // worker/index.ts to the API. The top level is staging, deployed by
-// .github/workflows/deploy-staging-web.yml (setup: docs/staging.md);
+// .github/workflows/deploy-staging-web.yml, its previews by deploy-preview.yml
+// with this file as dev has it (setup: docs/staging.md);
 // env.production is production, deployed by deploy-production.yml
 // (`wrangler deploy --env production`, docs/production.md).
 {

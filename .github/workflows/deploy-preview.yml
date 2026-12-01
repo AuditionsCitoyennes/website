@@ -1,0 +1,337 @@
+name: Deploy preview
+
+# A pull request's preview, pr-<number>-auditions-staging.<account>.workers.dev,
+# linked from the pull request's checks ("Staging preview"). It talks to the
+# staging API through the Worker's /api. Setup: docs/staging.md.
+#
+# It follows a run of "Build preview" (preview-build.yml), and is always dev's
+# own file: GitHub runs a workflow_run workflow as the default branch has it,
+# on that branch, which the environment `staging` is limited to. The tools, the
+# Worker's code and its settings are dev's; the pull request gives the built
+# files, taken as data, and nothing it built is run here.
+#
+# Jobs. `pull` settles which pull request it is, from the event and GitHub's
+# API, never from the artifact; no secret, no environment. `pending` and
+# `status` write the status on the pull request's commit: the only ones allowed
+# to, they run none of the repository's code. `deploy` runs in the environment
+# `staging` and reads its secrets there, once the files were checked, each one
+# given to the steps that use it.
+on:
+  workflow_run:
+    workflows: ["Build preview"]
+    types: [completed]
+
+permissions: {}
+
+env:
+  WORKER: auditions-staging
+  CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+
+jobs:
+  pull:
+    name: Which pull request
+    if: >-
+      github.ref == 'refs/heads/dev' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      # Empty when there is nothing to deploy: the jobs below are skipped.
+      number: ${{ steps.pull.outputs.number }}
+      sha: ${{ steps.pull.outputs.sha }}
+      # true when the commit changes the Worker, which stays dev's here.
+      worker: ${{ steps.worker.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # For the TypeScript of scripts/deploy, which this node runs as it is.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+
+      # The event's own list of pull requests is not used: GitHub may leave it
+      # empty, or put there every pull request of the branch. Those of the
+      # branch are asked for, and the script keeps the one whose head is the
+      # commit that was built.
+      - name: Find the pull request
+        id: pull
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=all -f head="$GITHUB_REPOSITORY_OWNER:$BRANCH" -f per_page=100 \
+            > "$RUNNER_TEMP/pulls.json"
+          node scripts/deploy/previewPull.ts "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/pulls.json"
+
+      # Since the commit's branch left dev, whatever the pull request's base:
+      # the objects git has for the two, there and at the commit.
+      - name: Does it change the Worker?
+        id: worker
+        if: steps.pull.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.pull.outputs.sha }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          worker() { # COMMIT
+            gh api "$repo/contents/apps/web?ref=$1" \
+              --jq '.[] | select(.name == "worker" or .name == "wrangler.jsonc") | "\(.name) \(.sha)"'
+          }
+          left=$(gh api "$repo/compare/$GITHUB_SHA...$SHA?per_page=1" --jq .merge_base_commit.sha)
+          before=$(worker "$left")
+          after=$(worker "$SHA")
+          changed=false
+          if [ "$before" != "$after" ]; then changed=true; fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+  pending:
+    name: Say the preview is coming
+    needs: pull
+    if: needs.pull.outputs.number != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Write the status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.pull.outputs.number }}
+          SHA: ${{ needs.pull.outputs.sha }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+            -f state=pending -f context="Staging preview" \
+            -f description="Deploying #$PR's site" >/dev/null
+
+  deploy:
+    needs: pull
+    if: needs.pull.outputs.number != ''
+    runs-on: ubuntu-24.04
+    environment: staging
+    timeout-minutes: 25
+    # One deploy of a pull request at a time. The running one is not cancelled:
+    # each looks at the pull request again right before it uploads, and uploads
+    # nothing once the head has moved on. A waiting one is replaced.
+    concurrency:
+      group: deploy-preview-${{ needs.pull.outputs.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      # The artifact of another run.
+      actions: read
+    outputs:
+      # Empty when the pull request moved on before the upload.
+      number: ${{ steps.again.outputs.number }}
+      url: ${{ steps.deploy.outputs.url }}
+    env:
+      PR: ${{ needs.pull.outputs.number }}
+      SHA: ${{ needs.pull.outputs.sha }}
+    steps:
+      # Only whether each secret is set comes here, not its value.
+      - name: Check the settings
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN != '' && 'set' || '' }}
+          PROXY_SECRET: ${{ secrets.STAGING_PROXY_SECRET != '' && 'set' || '' }}
+        run: |
+          missing=""
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID PROXY_SECRET; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Not set:$missing — see docs/staging.md"
+            exit 1
+          fi
+
+      # dev, at this run's own commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No cache: nothing the build wrote comes here but the artifact.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: apps/web/dist
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      # Files of the site and nothing else (scripts/deploy/previewTree.ts), in
+      # dist and nowhere else in the checkout. No step so far was given a
+      # secret. The outline build and its largest file, for the check of the
+      # site, are read from the files too.
+      - name: Check the files
+        id: files
+        run: |
+          if [ "$(git status --porcelain --ignored)" != '!! apps/web/dist/' ]; then
+            echo "::error::the checkout holds more than dev's files and apps/web/dist"
+            exit 1
+          fi
+          node scripts/deploy/previewTree.ts apps/web/dist
+
+      # For wrangler, the version and the files dev's package-lock.json names.
+      # No package's install script runs.
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+
+      # As the job `pull` did: time has passed since, and a job run again on
+      # its own has that job's earlier answer.
+      - name: Look at the pull request again
+        id: again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=all -f head="$GITHUB_REPOSITORY_OWNER:$BRANCH" -f per_page=100 \
+            > "$RUNNER_TEMP/pulls.json"
+          node scripts/deploy/previewPull.ts "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/pulls.json"
+
+      # A version of the staging Worker, with the pull request's files, at an
+      # address of its own: the staging site stays on its own version.
+      - name: Deploy
+        id: deploy
+        if: steps.again.outputs.number == needs.pull.outputs.number
+        working-directory: apps/web
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
+          PROXY_SECRET: ${{ secrets.STAGING_PROXY_SECRET }}
+        run: |
+          # The wrangler npm ci installed, nothing fetched here.
+          wrangler="$GITHUB_WORKSPACE/node_modules/.bin/wrangler"
+          secrets="$RUNNER_TEMP/secrets.env"
+          trap 'rm -f "$secrets"' EXIT
+          (umask 077 && printf 'PROXY_SECRET=%s\n' "$PROXY_SECRET" > "$secrets")
+          export WRANGLER_OUTPUT_FILE_PATH="$RUNNER_TEMP/wrangler.ndjson"
+
+          # wrangler names the files it uploads, and repeats what Cloudflare
+          # says of them: its output is shown with the runner's commands off.
+          # Staging is the top level of wrangler.jsonc: --env "" says so.
+          resume=$(openssl rand -hex 16)
+          echo "::stop-commands::$resume"
+          status=0
+          "$wrangler" versions upload --env "" --preview-alias "pr-$PR" \
+            --secrets-file "$secrets" --message "PR #$PR $SHA" 2>&1 || status=$?
+          echo
+          echo "::$resume::"
+          if [ "$status" != 0 ]; then
+            echo "::error::wrangler versions upload failed ($status)"
+            exit 1
+          fi
+
+          # The address, from wrangler's own record of the upload.
+          url=$(jq -r 'select(.type == "version-upload") | .preview_alias_url // empty' \
+            "$WRANGLER_OUTPUT_FILE_PATH")
+          if ! [[ "$url" =~ ^https://pr-$PR-$WORKER\.[a-z0-9-]+\.workers\.dev$ ]]; then
+            echo "::error::no preview address of this pull request in wrangler's output"
+            exit 1
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Say what is deployed
+        if: steps.deploy.outputs.url != ''
+        env:
+          WORKER_CHANGED: ${{ needs.pull.outputs.worker }}
+          FILES: ${{ steps.files.outputs.files }}
+          BYTES: ${{ steps.files.outputs.bytes }}
+        run: |
+          {
+            echo "### Pull request #$PR"
+            echo ""
+            echo "$FILES files, $BYTES bytes, built from \`$SHA\`. The Worker and its settings are dev's, \`$GITHUB_SHA\`."
+            if [ "$WORKER_CHANGED" = true ]; then
+              echo ""
+              echo "Its branch changes apps/web/worker or apps/web/wrangler.jsonc: that part is not in its preview."
+            fi
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The same check as the staging site's, on what is deployed as on what
+      # it answers.
+      - name: Check the site
+        if: steps.deploy.outputs.url != ''
+        env:
+          TITLE: Preview deployed
+          URL: ${{ steps.deploy.outputs.url }}
+          COMMIT: ${{ needs.pull.outputs.sha }}
+          BUILD: ${{ steps.files.outputs.build }}
+          LARGEST: ${{ steps.files.outputs.largest }}
+          # The deploy's own pass through the gate (Cloudflare Access): a
+          # service token, allowed by the gate's "Service Auth" policy.
+          ACCESS_ID: ${{ secrets.STAGING_ACCESS_CLIENT_ID }}
+          ACCESS_SECRET: ${{ secrets.STAGING_ACCESS_CLIENT_SECRET }}
+        run: scripts/deploy/checkStagingSite.sh
+
+  # A workflow_run run does not show in the pull request's checks: the status
+  # says how it ended, whatever happened, the search for the pull request
+  # included. A status belongs to the commit, which two branches may share: it
+  # names the pull request. It links that one's preview address and nothing
+  # else.
+  status:
+    name: Link the preview from the pull request
+    needs: [pull, pending, deploy]
+    if: >-
+      always() && (needs.pull.outputs.number != '' ||
+      (needs.pull.result != 'success' && needs.pull.result != 'skipped'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Write the status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.deploy.result }}
+          DEPLOYED: ${{ needs.deploy.outputs.number }}
+          URL: ${{ needs.deploy.outputs.url }}
+          PR: ${{ needs.pull.outputs.number }}
+          SHA: ${{ needs.pull.outputs.sha || github.event.workflow_run.head_sha }}
+          WORKER_CHANGED: ${{ needs.pull.outputs.worker }}
+        run: |
+          report() { # STATE DESCRIPTION [gh api's other arguments]
+            local state=$1 description=$2
+            shift 2
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+              -f state="$state" -f context="Staging preview" \
+              -f description="$description" "$@" >/dev/null
+          }
+          see="Deploy preview, run $GITHUB_RUN_NUMBER"
+          # The version is at its address, whatever came after the upload.
+          if [ "$RESULT" != success ] && [ -n "$URL" ]; then
+            report failure "#$PR: uploaded, but its check did not pass: see Actions, $see"
+            exit 0
+          fi
+          case "$RESULT" in
+            success) ;;
+            cancelled)
+              report error "${PR:+#$PR: }deploy cancelled, or replaced by a newer one ($see)"
+              exit 0
+              ;;
+            *)
+              report failure "${PR:+#$PR: }not deployed: see Actions, $see"
+              exit 0
+              ;;
+          esac
+          if [ -z "$DEPLOYED" ]; then
+            report error "#$PR: not deployed, the pull request moved on or was closed ($see)"
+            exit 0
+          fi
+          if ! [[ "$URL" =~ ^https://pr-$PR-$WORKER\.[a-z0-9-]+\.workers\.dev$ ]]; then
+            report error "#$PR: not linked, see Actions, $see"
+            echo "::error::the deploy gave an address that is not this pull request's preview"
+            exit 1
+          fi
+          description="Open #$PR's site"
+          [ "$WORKER_CHANGED" != true ] || description="$description (with dev's Worker, not its own)"
+          report success "$description" -f target_url="$URL"
