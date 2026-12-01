@@ -24,6 +24,7 @@ import type { MeshClient } from "./gl/meshClientCore";
 import { tilesMoved, type ViewInSight } from "./plateau/lidMapSwitch";
 import { riseStartFor } from "./plateau/riseSwitch";
 import { labelGlyphOptions, labelTileGate } from "./labelFont";
+import { withSiteReferrer } from "./siteReferrer";
 import { useMapView, type MapView } from "./composables/useMapView";
 import { useScopeMask } from "./composables/useScopeMask";
 import { usePlateauFrames } from "./composables/usePlateauFrames";
@@ -849,12 +850,13 @@ function mountMap() {
       // globe-native (dual mercator/ECEF programs morphed onto the sphere below
       // z6 via the experimental custom-layer API), so no projection juggling.
       // The plateau's `ac-dem://` DEM tiles answered in the page (relief/demHook.ts),
-      // every other URL left alone — and, where the labels are drawn with the
-      // site's font, a tile asked for before that font is in waits for it
-      // (labelFont.ts): the map itself never does. Typed as sync by mapbox's
-      // .d.ts, but awaited at runtime (`params || {url}`): one cast.
+      // every other URL left alone, with the site's origin as the referrer of
+      // those that are Mapbox's (siteReferrer.ts) — and, where the labels are
+      // drawn with the site's font, a tile asked for before that font is in
+      // waits for it (labelFont.ts): the map itself never does. Typed as sync by
+      // mapbox's .d.ts, but awaited at runtime (`params || {url}`): one cast.
       transformRequest: labelTileGate(
-        demTransformRequest,
+        withSiteReferrer(demTransformRequest),
       ) as unknown as mapboxgl.MapOptions["transformRequest"],
       // The labels' letters: the style's files, or drawn on the device with
       // the site's font (labelFont.ts). The lid's map gets the same.
