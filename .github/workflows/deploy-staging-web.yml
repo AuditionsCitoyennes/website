@@ -1,18 +1,21 @@
 name: Deploy staging site
 
-# The web app on Cloudflare (apps/web/wrangler.jsonc). Every merge into dev
-# that touches it goes to https://staging.auditionscitoyennes.com; every pull
-# request gets its own preview, pr-<number>-auditions-staging.<account>.workers.dev,
-# linked from the pull request's checks ("Staging preview"). Both talk to the
-# staging API through the Worker's /api. Setup: docs/staging.md.
+# The web app on Cloudflare (apps/web/wrangler.jsonc): every merge into dev
+# that touches it goes to https://staging.auditionscitoyennes.com, which talks
+# to the staging API through the Worker's /api. Pull requests get previews of
+# their own: preview-build.yml builds them, deploy-preview.yml deploys them.
+# Setup: docs/staging.md.
 #
-# Two jobs. `build` installs the packages and builds the site: it has no
-# secret, is not in a GitHub environment, and hands the built files over as an
-# artifact. `deploy` runs in the environment `staging` and reads its secrets
-# there, each one given to the steps that use it: it starts from its own
-# checkout and install, takes the built files as data, and runs no package
-# script and no build. What it runs with a secret is the wrangler
-# package-lock.json pins, and curl.
+# Two jobs. `build` (build-staging-site.yml) installs the packages and builds
+# the site: it has no secret, is not in a GitHub environment, and hands the
+# built files over as an artifact. `deploy` runs in the environment `staging`,
+# which takes the branch dev only, and reads its secrets there, each one given
+# to the steps that use it: it starts from its own checkout and install, takes
+# the built files as data, and runs no package script and no build. What it
+# runs with a secret is the wrangler package-lock.json pins, and curl.
+#
+# deploy-production.yml finds the commit staging's site runs by this file's
+# name, in its runs on a push to dev.
 on:
   push:
     branches: [dev]
@@ -22,126 +25,32 @@ on:
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/deploy-staging-web.yml"
+      - ".github/workflows/build-staging-site.yml"
       - "scripts/deploy/outlines.sh"
-  pull_request:
-    paths:
-      - "apps/web/**"
-      - "packages/shared/**"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/deploy-staging-web.yml"
-      - "scripts/deploy/outlines.sh"
+      - "scripts/deploy/checkStagingSite.sh"
   workflow_dispatch:
 
-# A newer push to the same pull request (or to dev) replaces the running one.
+# A newer push to dev replaces the running one.
 concurrency:
-  group: deploy-staging-web-${{ github.event.pull_request.number || github.ref }}
+  group: deploy-staging-web-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
-  WORKER: auditions-staging
   SITE: https://staging.auditionscitoyennes.com
   CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
 
 jobs:
   build:
-    # Pull requests from a fork get no secrets (the repository is public, so
-    # anyone may open one): no preview for them. None either for a pull
-    # request Dependabot opened, whoever pushed the last commit to its branch:
-    # the versions it proposes are built here once merged.
-    if: >-
-      github.event.pull_request.user.login != 'dependabot[bot]' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      outlines: ${{ steps.outlines.outputs.build }}
-      largest: ${{ steps.outlines.outputs.largest }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The step that talks to GitHub is given a token itself: none is
-          # left in the clone.
-          persist-credentials: false
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-
-      # No package's install script runs: the build needs none (the native
-      # parts of esbuild, rolldown and lightningcss are packages of their
-      # own).
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-
-      # The outline build apps/web/outlines.lock.json names, from its GitHub
-      # release (docs/map-outlines.md "Hosting"): fetched before the build, so
-      # a build not released fails the deploy in seconds. No skip: a deploy
-      # without the files would fall back to the API without a word.
-      - name: Fetch the outline build
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/deploy/outlines.sh fetch
-
-      # Public values only: what the browser gets anyway.
-      - name: Build
-        env:
-          VITE_APP_ENV: staging
-          # The Analyses, kept on staging while they mature (docs/feature-flags.md).
-          VITE_ANALYSES: "on"
-          VITE_SUPABASE_URL: https://papnqtvugzqtllcwigfi.supabase.co
-          VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_uqMDtN2yFb6Y6h3gHPfYOA_Xa6lAmHK
-          # Empty: the API is the site's own /api (the Worker forwards it).
-          VITE_API_URL: ""
-          VITE_MAPBOX_TOKEN: ${{ vars.MAPBOX_TOKEN }}
-          VITE_MAPBOX_STYLE: ${{ vars.MAPBOX_STYLE }}
-          # Options that are off until their repository variable is given a
-          # value (docs/feature-flags.md).
-          VITE_TURNSTILE_SITE_KEY: ${{ vars.STAGING_VITE_TURNSTILE_SITE_KEY }}
-          VITE_CSP: ${{ vars.STAGING_VITE_CSP }}
-        run: |
-          # An option nobody set is left out of the build, not passed empty.
-          for name in VITE_TURNSTILE_SITE_KEY VITE_CSP; do
-            [ -n "${!name}" ] || unset "$name"
-          done
-          npm run build --workspace=@ac/web
-          # Staging is not for search engines: the build itself
-          # (VITE_APP_ENV=staging) puts the noindex header in the `/*` block
-          # of dist/_headers, which holds one block per path
-          # (apps/web/public/_headers); robots.txt turns every crawler away.
-          printf 'User-agent: *\nDisallow: /\n' > apps/web/dist/robots.txt
-
-      # Same origin: the app reads /map-data/outlines/<build>/ (VITE_MAP_DATA_BASE
-      # unset), from the same lock the build just baked in.
-      - name: Add the outline build
-        id: outlines
-        run: scripts/deploy/outlines.sh install
-
-      # The built site, for the deploy job; a re-run replaces it.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: site
-          path: apps/web/dist
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 1
+    uses: ./.github/workflows/build-staging-site.yml
 
   deploy:
     needs: build
-    # The same test as the build's, on the job that holds the secrets.
-    if: >-
-      github.event.pull_request.user.login != 'dependabot[bot]' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     environment: staging
     timeout-minutes: 25
-    outputs:
-      url: ${{ steps.deploy.outputs.url }}
     steps:
       # Only whether each secret is set comes here, not its value.
       - name: Check the settings
@@ -177,218 +86,30 @@ jobs:
           path: apps/web/dist
 
       - name: Deploy
-        id: deploy
         working-directory: apps/web
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           PROXY_SECRET: ${{ secrets.STAGING_PROXY_SECRET }}
-          PR: ${{ github.event.pull_request.number }}
         run: |
           # The wrangler npm ci installed, nothing fetched here.
           wrangler="$GITHUB_WORKSPACE/node_modules/.bin/wrangler"
           secrets="$RUNNER_TEMP/secrets.env"
           trap 'rm -f "$secrets"' EXIT
           (umask 077 && printf 'PROXY_SECRET=%s\n' "$PROXY_SECRET" > "$secrets")
-
-          # A preview is a version of the Worker: the very first run, from a
-          # pull request, creates the Worker first (404: none yet). curl reads
-          # the header with the token on its stdin: it is on no command line.
-          exists=$(curl -s -o /dev/null -w '%{http_code}' -H @- \
-            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER/settings" \
-            <<<"Authorization: Bearer $CLOUDFLARE_API_TOKEN")
           # Staging is the top level of wrangler.jsonc: --env "" says so.
-          if [ -z "$PR" ] || [ "$exists" = 404 ]; then
-            "$wrangler" deploy --env "" --secrets-file "$secrets" --message "$GITHUB_SHA"
-          fi
+          "$wrangler" deploy --env "" --secrets-file "$secrets" --message "$GITHUB_SHA"
 
-          if [ -n "$PR" ]; then
-            out=$("$wrangler" versions upload --env "" --preview-alias "pr-$PR" \
-              --secrets-file "$secrets" --message "PR #$PR $GITHUB_SHA")
-            echo "$out"
-            url=$(grep -oE "https://pr-$PR-$WORKER\.[a-z0-9-]+\.workers\.dev" <<<"$out" | head -1)
-          else
-            url=$SITE
-          fi
-          if [ -z "$url" ]; then
-            echo "::error::no preview URL in wrangler's output"
-            exit 1
-          fi
-          echo "url=$url" >> "$GITHUB_OUTPUT"
-
-      # The site answers, its pages are the app's, and its /api reaches the
-      # API with the visitor's address: Cloudflare's /cdn-cgi/trace says what
-      # address it saw, /api/health what the API saw — the same, or the rate
-      # limits would put every visitor together. And it answers the deploy's
-      # pass only: the page and the API asked without it must not be served,
-      # on the staging domain as on a preview's address.
+      # The site answers, its /api reaches the API with the visitor's address,
+      # it serves the outline build, and the gate stands in front of it.
       - name: Check the site
         env:
-          URL: ${{ steps.deploy.outputs.url }}
+          TITLE: Staging site deployed
+          URL: ${{ env.SITE }}
+          COMMIT: ${{ github.sha }}
           BUILD: ${{ needs.build.outputs.outlines }}
           LARGEST: ${{ needs.build.outputs.largest }}
           # The deploy's own pass through the gate (Cloudflare Access): a
           # service token, allowed by the gate's "Service Auth" policy.
           ACCESS_ID: ${{ secrets.STAGING_ACCESS_CLIENT_ID }}
           ACCESS_SECRET: ${{ secrets.STAGING_ACCESS_CLIENT_SECRET }}
-        run: |
-          # The pass, in a file curl reads its headers from: it is on no
-          # command line.
-          pass="$RUNNER_TEMP/access.headers"
-          trap 'rm -f "$pass"' EXIT
-          (umask 077 && printf 'CF-Access-Client-Id: %s\nCF-Access-Client-Secret: %s\n' \
-            "$ACCESS_ID" "$ACCESS_SECRET" > "$pass")
-          get() {
-            if [ -n "$ACCESS_ID" ]; then
-              curl -4 -H @"$pass" "$@"
-            else
-              curl -4 "$@"
-            fi
-          }
-          # A new domain waits for its certificate (minutes, the first time).
-          for _ in $(seq 1 60); do
-            code=$(get -s --max-time 10 -o /dev/null -w '%{http_code}' "$URL/" || true)
-            [ "$code" = 200 ] && break
-            # Sent to the gate's sign-in page: the deploy has no pass.
-            if [ "$code" = 302 ] || [ "$code" = 401 ] || [ "$code" = 403 ]; then
-              echo "::error::$URL answers $code: behind the gate, and STAGING_ACCESS_CLIENT_ID / _SECRET are missing or not allowed by its Service Auth policy (docs/staging.md)"
-              exit 1
-            fi
-            sleep 10
-          done
-          # Without the pass: anything but the page, and anything but the
-          # API's answer. The gate is what keeps staging, and the test outbox
-          # its API serves, to the testers.
-          for path in / /api/health; do
-            for _ in 1 2 3; do
-              anonymous=$(curl -4 -s --max-time 10 -o /dev/null -w '%{http_code}' "$URL$path" || true)
-              [ "$anonymous" != 000 ] && break
-              sleep 5
-            done
-            if [ "$anonymous" = 200 ]; then
-              echo "::error::$URL$path answers 200 without the gate's pass: Cloudflare Access does not cover it (docs/staging.md \"The gate\")"
-              exit 1
-            elif [ "$anonymous" = 000 ]; then
-              echo "::error::$URL$path gave no answer without the gate's pass: the gate could not be checked"
-              exit 1
-            fi
-          done
-          get -sSf --max-time 10 "$URL/" | grep -q '<div id="app"'
-          get -sSf --max-time 10 "$URL/temoignages" | grep -q '<div id="app"'
-          seen=$(get -sSf --max-time 10 "$URL/cdn-cgi/trace" | sed -n 's/^ip=//p')
-          # The API may be redeploying at the same time (a merge touching
-          # both): it has a few minutes to come back with the shared secret.
-          for _ in $(seq 1 30); do
-            health=$(get -sSf --max-time 20 "$URL/api/health")
-            api=$(jq -r .ip <<<"$health")
-            [ "$api" = "$seen" ] && break
-            sleep 10
-          done
-          echo "$health" | jq .
-          [ "$(jq -r .serviceRole <<<"$health")" = "true" ]
-          # A route the API keeps for the site's Worker (REQUIRE_PROXY): the
-          # Worker vouches for the request with the shared secret. A place
-          # read, through the service role's read functions — never a
-          # whole-table pull (/api/auditions refuses past 5,000 auditions).
-          facets=$(get -sSf --max-time 30 "$URL/api/places/facets")
-          jq -e '.themes | type == "array"' <<<"$facets" >/dev/null
-          if [ "$api" != "$seen" ]; then
-            echo "::error::the API sees $api, Cloudflare saw $seen: the visitor's address is lost (STAGING_PROXY_SECRET on both sides?)"
-            exit 1
-          fi
-          {
-            echo "### Staging site deployed"
-            echo ""
-            echo "| | |"
-            echo "|---|---|"
-            echo "| URL | $URL |"
-            echo "| Commit | \`$GITHUB_SHA\` |"
-            echo "| API version | \`$(jq -r .version <<<"$health")\` |"
-            echo "| Visitor's address, as Cloudflare and the API see it | \`$api\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          # The outline build (scripts/deploy/outlines.sh): its root.json is
-          # that build's, as JSON, immutable. A path that is no file answers
-          # the app's page with a 200 too, so the body is read, not the status.
-          base="$URL/map-data/outlines/$BUILD"
-          root=$(get -sSf --max-time 20 -D "$RUNNER_TEMP/root.headers" "$base/root.json" || true)
-          if ! jq -e --arg b "$BUILD" '.v == 1 and .build == $b' <<<"$root" >/dev/null 2>&1 ||
-            ! grep -qi '^content-type: application/json' "$RUNNER_TEMP/root.headers" ||
-            ! grep -qi '^cache-control:.*immutable' "$RUNNER_TEMP/root.headers"; then
-            echo "::error::outline build $BUILD not served: see docs/map-outlines.md \"Hosting\""
-            exit 1
-          fi
-          # Evidence only (docs/map-outlines.md "Hosting"): the bytes on the
-          # wire with and without compression (curl decodes nothing without
-          # --compressed), and what a file that is not there gets.
-          header() { # NAME, the response's headers on stdin
-            { grep -i "^$1:" || true; } | head -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'
-          }
-          status() { head -1 | awk '{print $2}'; }
-          bytes() { sed -n 's/^size_download=//p'; }
-          {
-            echo ""
-            echo "### Outline build \`$BUILD\` on the site"
-            echo ""
-            echo "| File | Status | Content-Type | Cache-Control | Content-Encoding | Bytes (gzip, br) | Bytes (identity) | Ratio |"
-            echo "|---|---|---|---|---|---|---|---|"
-          } >> "$GITHUB_STEP_SUMMARY"
-          for f in root.json k/fr_dep_69.json "$LARGEST"; do
-            zipped=$(get -s --max-time 30 -o /dev/null -D - -w 'size_download=%{size_download}\n' \
-              -H 'Accept-Encoding: gzip, br' "$base/$f" || true)
-            plain=$(get -s --max-time 30 -o /dev/null -D - -w 'size_download=%{size_download}\n' \
-              -H 'Accept-Encoding: identity' "$base/$f" || true)
-            zb=$(bytes <<<"$zipped")
-            pb=$(bytes <<<"$plain")
-            ratio=$(awk -v z="${zb:-0}" -v p="${pb:-0}" 'BEGIN { if (z > 0) printf "%.2fx", p / z; else print "-" }')
-            row="| \`$f\` | $(status <<<"$zipped") | $(header content-type <<<"$zipped") | $(header cache-control <<<"$zipped") | $(header content-encoding <<<"$zipped") | $zb | $pb | $ratio |"
-            echo "$row"
-            echo "$row" >> "$GITHUB_STEP_SUMMARY"
-          done
-          {
-            echo ""
-            echo "| Missing file \`k/fr_dep_zz.json\` | Status | Content-Type | Cache-Control |"
-            echo "|---|---|---|---|"
-          } >> "$GITHUB_STEP_SUMMARY"
-          # cors is what the app's fetch() sends, navigate what a page load
-          # sends. Cloudflare documents the app's page for navigations only
-          # (anything else runs the Worker: the API's answer), and wrangler
-          # dev takes every request as one: these rows show which it is.
-          for mode in plain cors navigate; do
-            extra=()
-            case $mode in
-              cors) extra=(-H 'Sec-Fetch-Mode: cors' -H 'Sec-Fetch-Dest: empty') ;;
-              navigate) extra=(-H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document') ;;
-            esac
-            missing=$(get -s --max-time 20 -o /dev/null -D - "${extra[@]}" "$base/k/fr_dep_zz.json" || true)
-            row="| $mode | $(status <<<"$missing") | $(header content-type <<<"$missing") | $(header cache-control <<<"$missing") |"
-            echo "$row"
-            echo "$row" >> "$GITHUB_STEP_SUMMARY"
-          done
-
-  # The link to the preview is written on the pull request's commit by a job
-  # of its own: the only one allowed to write a status, and it runs none of
-  # the repository's code. It links this pull request's preview address and
-  # nothing else.
-  preview-link:
-    name: Link the preview from the pull request
-    needs: deploy
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      statuses: write
-    steps:
-      - name: Link the preview from the pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-          URL: ${{ needs.deploy.outputs.url }}
-          PR: ${{ github.event.pull_request.number }}
-          SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if ! [[ "$URL" =~ ^https://pr-$PR-$WORKER\.[a-z0-9-]+\.workers\.dev$ ]]; then
-            echo "::error::the deploy gave an address that is not this pull request's preview"
-            exit 1
-          fi
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
-            -f state=success -f context="Staging preview" \
-            -f description="Open this pull request's site" -f target_url="$URL" >/dev/null
+        run: scripts/deploy/checkStagingSite.sh

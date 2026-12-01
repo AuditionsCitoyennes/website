@@ -1,0 +1,37 @@
+name: Build preview
+
+# The site of a pull request, built for its preview
+# (pr-<number>-auditions-staging.<account>.workers.dev): no secret, no GitHub
+# environment, a read-only token, and nothing leaves but the artifact `site`.
+# When a run of this workflow ends well, deploy-preview.yml, as dev has it,
+# takes that artifact as data and deploys it. It knows this workflow by its
+# name and its file. docs/staging.md, Previews.
+on:
+  pull_request:
+    paths:
+      - "apps/web/**"
+      - "packages/shared/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/preview-build.yml"
+      - ".github/workflows/build-staging-site.yml"
+      - "scripts/deploy/outlines.sh"
+
+# A newer push to the same pull request replaces the running one.
+concurrency:
+  group: preview-build-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # No preview for a pull request from a fork (the repository is public, so
+    # anyone may open one), nor for one Dependabot opened, whoever pushed the
+    # last commit to its branch: the versions it proposes are built once
+    # merged. deploy-preview.yml holds to the same rule.
+    if: >-
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/build-staging-site.yml

@@ -1,0 +1,95 @@
+name: Build staging site
+
+# The site built for staging, for the workflows that call it:
+# deploy-staging-web.yml (the staging site, from dev) and preview-build.yml (a
+# pull request's preview). It installs the packages, builds, and hands the
+# built files over as the artifact `site` of the calling run. No secret, no
+# GitHub environment, a read-only token.
+on:
+  workflow_call:
+    outputs:
+      outlines:
+        description: The outline build the site serves
+        value: ${{ jobs.build.outputs.outlines }}
+      largest:
+        description: Its largest file
+        value: ${{ jobs.build.outputs.largest }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      outlines: ${{ steps.outlines.outputs.build }}
+      largest: ${{ steps.outlines.outputs.largest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The step that talks to GitHub is given a token itself: none is
+          # left in the clone.
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      # No package's install script runs: the build needs none (the native
+      # parts of esbuild, rolldown and lightningcss are packages of their
+      # own).
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+
+      # The outline build apps/web/outlines.lock.json names, from its GitHub
+      # release (docs/map-outlines.md "Hosting"): fetched before the build, so
+      # a build not released fails the deploy in seconds. No skip: a deploy
+      # without the files would fall back to the API without a word.
+      - name: Fetch the outline build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/deploy/outlines.sh fetch
+
+      # Public values only: what the browser gets anyway.
+      - name: Build
+        env:
+          VITE_APP_ENV: staging
+          # The Analyses, kept on staging while they mature (docs/feature-flags.md).
+          VITE_ANALYSES: "on"
+          VITE_SUPABASE_URL: https://papnqtvugzqtllcwigfi.supabase.co
+          VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_uqMDtN2yFb6Y6h3gHPfYOA_Xa6lAmHK
+          # Empty: the API is the site's own /api (the Worker forwards it).
+          VITE_API_URL: ""
+          VITE_MAPBOX_TOKEN: ${{ vars.MAPBOX_TOKEN }}
+          VITE_MAPBOX_STYLE: ${{ vars.MAPBOX_STYLE }}
+          # Options that are off until their repository variable is given a
+          # value (docs/feature-flags.md).
+          VITE_TURNSTILE_SITE_KEY: ${{ vars.STAGING_VITE_TURNSTILE_SITE_KEY }}
+          VITE_CSP: ${{ vars.STAGING_VITE_CSP }}
+        run: |
+          # An option nobody set is left out of the build, not passed empty.
+          for name in VITE_TURNSTILE_SITE_KEY VITE_CSP; do
+            [ -n "${!name}" ] || unset "$name"
+          done
+          npm run build --workspace=@ac/web
+          # Staging is not for search engines: the build itself
+          # (VITE_APP_ENV=staging) puts the noindex header in the `/*` block
+          # of dist/_headers, which holds one block per path
+          # (apps/web/public/_headers); robots.txt turns every crawler away.
+          printf 'User-agent: *\nDisallow: /\n' > apps/web/dist/robots.txt
+
+      # Same origin: the app reads /map-data/outlines/<build>/ (VITE_MAP_DATA_BASE
+      # unset), from the same lock the build just baked in.
+      - name: Add the outline build
+        id: outlines
+        run: scripts/deploy/outlines.sh install
+
+      # The built site, for the deploy job; a re-run replaces it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: apps/web/dist
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1

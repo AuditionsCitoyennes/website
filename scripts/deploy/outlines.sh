@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The static outline build (docs/map-outlines.md) on the staging site, for
-# .github/workflows/deploy-staging-web.yml: the build apps/web/outlines.lock.json
-# names, from its GitHub release, served by the site itself under
-# /map-data/outlines/<build>/ (the web's default base: VITE_MAP_DATA_BASE unset).
+# The static outline build (docs/map-outlines.md) on the staging site and the
+# previews, for .github/workflows/build-staging-site.yml (and on production,
+# for deploy-production.yml): the build apps/web/outlines.lock.json names, from
+# its GitHub release, served by the site itself under /map-data/outlines/<build>/
+# (the web's default base: VITE_MAP_DATA_BASE unset).
 #
 #   outlines.sh fetch     before the web build: checks the lock, downloads the
 #                         release's tarball into $WORK, checks its sha256 and
