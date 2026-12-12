@@ -2,12 +2,12 @@
 // (docs/production.md). Four commands, run by node as they are (no dependency):
 //
 //   node scripts/deploy/productionSite.ts hosts <wrangler.jsonc>
-//       From PROD_SITE_HOST (the site's public host: the bare domain or its
-//       www name), PROD_REHEARSAL_HOST (a host of the same zone, never public)
-//       and PROD_PUBLIC ("true" from switch day on, else not set), prints one
-//       per line: `host=` and `origin=` (where the site is checked, and what
+//       From PROD_SITE_HOST (the site's public host, its www name),
+//       PROD_REHEARSAL_HOST (a host of the same zone, never public) and
+//       PROD_PUBLIC ("true" from switch day on, else not set), prints one per
+//       line: `host=` and `origin=` (where the site is checked, and what
 //       the API takes as the site's address), `public=` ("true" or empty),
-//       `public_host=`, `alias=` (its other name, which redirects to it),
+//       `public_host=`, `alias=` (the bare domain, which redirects to it),
 //       `routes=` (space-separated, the hosts of the Worker's routes) and
 //       `edge=` (a host of the zone that Cloudflare always proxies: staging's).
 //       A host the file gives the staging Worker is refused.
@@ -42,7 +42,7 @@ export interface SiteHosts {
   /** Whether the public host must be served by this Worker (from switch day on). */
   public: boolean;
   publicHost: string;
-  /** The public host's other name (bare or www), redirected to it. */
+  /** The public host's other name, the bare domain, redirected to it. */
   alias: string;
   /** The hosts of the Worker's routes, the same before and after the switch. */
   routes: string[];
@@ -59,11 +59,6 @@ function checkedHost(name: string, value: string | undefined): string {
   return value;
 }
 
-/** The other name of a bare domain or of its www host. */
-export function aliasOf(host: string): string {
-  return host.startsWith("www.") ? host.slice(4) : `www.${host}`;
-}
-
 export function siteHosts(
   env: { PROD_SITE_HOST?: string; PROD_REHEARSAL_HOST?: string; PROD_PUBLIC?: string },
   /** Hosts another Worker holds (staging's), never given to this one. */
@@ -75,8 +70,10 @@ export function siteHosts(
   }
   const isPublic = word === "true";
   const site = checkedHost("PROD_SITE_HOST", env.PROD_SITE_HOST);
-  const alias = aliasOf(site);
-  if (!HOST.test(alias)) throw new Error("PROD_SITE_HOST must be a domain or its www host");
+  const alias = site.slice("www.".length);
+  if (!site.startsWith("www.") || !HOST.test(alias)) {
+    throw new Error("PROD_SITE_HOST must be a domain's www host");
+  }
   const routes = [site];
   let host = site;
   // Once the site is public, the rehearsal host may go (docs/production.md).
@@ -85,8 +82,9 @@ export function siteHosts(
     if (rehearsal === site || rehearsal === alias) {
       throw new Error("PROD_REHEARSAL_HOST must be another host than the public ones");
     }
-    const bare = site.startsWith("www.") ? alias : site;
-    if (!rehearsal.endsWith(`.${bare}`)) throw new Error(`PROD_REHEARSAL_HOST must be in ${bare}`);
+    if (!rehearsal.endsWith(`.${alias}`)) {
+      throw new Error(`PROD_REHEARSAL_HOST must be in ${alias}`);
+    }
     routes.push(rehearsal);
     if (!isPublic) host = rehearsal;
   }

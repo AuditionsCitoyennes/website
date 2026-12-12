@@ -354,6 +354,14 @@ jobs:
           ref=$(scripts/deploy/scaleway.sh image)
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
+      # An approval or a re-run of this job may come long after the plan.
+      - name: Still what was planned
+        env:
+          PUBLIC: ${{ needs.plan.outputs.public }}
+          PUBLIC_NOW: ${{ vars.PROD_PUBLIC }}
+          PUBLIC_HOST: ${{ needs.plan.outputs.public_host }}
+        run: scripts/deploy/checkProductionSite.sh still
+
       - name: Deploy
         id: deploy
         env:
@@ -404,8 +412,8 @@ jobs:
           url=$(scripts/deploy/scaleway.sh deploy)
           echo "url=$url" >> "$GITHUB_OUTPUT"
 
-      # The deploy waited for its version on /health, asked with the proxy's
-      # secret. Now: its database key works, it serves the stored places, it
+      # The deploy waited for its version and its WEB_ORIGIN on /health, asked
+      # with the proxy's secret. Now: its database key works, it serves the stored places, it
       # has no test outbox, and its own address answers nobody but the Worker.
       - name: Check the deployed API
         env:
@@ -628,6 +636,14 @@ jobs:
           name: site-production
           path: target/apps/web/dist
 
+      # An approval or a re-run of this job may come long after the plan.
+      - name: Still what was planned
+        env:
+          PUBLIC: ${{ needs.plan.outputs.public }}
+          PUBLIC_NOW: ${{ vars.PROD_PUBLIC }}
+          PUBLIC_HOST: ${{ needs.plan.outputs.public_host }}
+        run: scripts/deploy/checkProductionSite.sh still
+
       # With routes and no custom domain, wrangler reads and writes no DNS
       # record: a host is served once its record is proxied (orange cloud),
       # and not before. The same routes on every deploy: publishing them may
@@ -647,6 +663,10 @@ jobs:
             "$wrangler" rollback "$WORKER_VERSION" --env production --yes \
               --message "rollback, run $GITHUB_RUN_ID"
             echo "version=$WORKER_VERSION" >> "$GITHUB_OUTPUT"
+            # The commit it was deployed with (--message, below), for the check.
+            commit=$("$wrangler" versions view "$WORKER_VERSION" --env production --json |
+              jq -r '.annotations["workers/message"] // empty | strings | select(test("\\A[0-9a-f]{40}\\z"))') || commit=""
+            echo "commit=$commit" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           secrets="$RUNNER_TEMP/secrets.env"
@@ -677,8 +697,9 @@ jobs:
           ALIAS: ${{ needs.plan.outputs.alias }}
           EDGE_HOST: ${{ needs.plan.outputs.edge }}
           PREPARED_OK: ${{ needs.plan.outputs.public != 'true' }}
-          # A rolled back version carries its own.
-          COMMIT: ${{ needs.plan.outputs.worker_version == '' && needs.plan.outputs.sha || '' }}
+          # A rolled back version carries its own files.
+          COMMIT: ${{ needs.plan.outputs.worker_version == '' && needs.plan.outputs.sha || steps.deploy.outputs.commit }}
+          UNNAMED_OK: ${{ needs.plan.outputs.worker_version != '' }}
           INDEX: ${{ needs.plan.outputs.worker_version == '' && 'target/apps/web/dist/index.html' || '' }}
           BUILD: ${{ needs.site-build.outputs.outlines }}
           TITLE: Production site deployed

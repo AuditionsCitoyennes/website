@@ -326,6 +326,9 @@ test("the version: another commit fails, a short commit is a prefix, none takes 
   older.dns[WWW] = worker(`https://${WWW}`, OLDER);
   fails(older, `serves the commit ${OLDER}, not ${COMMIT}`, PUBLIC);
   passes(live(), { ...PUBLIC, COMMIT: COMMIT.slice(0, 7), INDEX: "" });
+  const inside = live();
+  inside.dns[WWW] = worker(`https://${WWW}`, `${"d".repeat(33)}${"c".repeat(7)}`);
+  fails(inside, "serves the commit", { ...PUBLIC, COMMIT: "c".repeat(7), INDEX: "" });
   has(
     passes(older, { ...PUBLIC, COMMIT: "", INDEX: "" }).summary,
     `| Commit served | \`${OLDER}\` |`,
@@ -342,6 +345,26 @@ test("a version from before /version.json: refused for a deploy, taken for a rol
   // The app's page alone does not make it this Worker.
   zone.dns[WWW] = { ...zone.dns[WWW], "/api/health": { body: page } };
   fails(zone, "not this Worker", { ...PUBLIC, COMMIT: "", INDEX: "", BUILD: "" });
+});
+
+test("a rollback: the version it names, not the one it leaves", () => {
+  const back = { ...PUBLIC, INDEX: "", BUILD: "", UNNAMED_OK: "true" };
+  fails(live(), `serves the commit ${COMMIT}, not ${OLDER}`, { ...back, COMMIT: OLDER });
+  const older = live();
+  older.dns[WWW] = worker(`https://${WWW}`, OLDER);
+  const r = passes(older, { ...back, COMMIT: OLDER });
+  assert.ok(!r.log.includes("::warning::"), r.log);
+  has(r.summary, `| Commit served | \`${OLDER}\` |`);
+  // One from before /version.json, whose commit is known all the same.
+  older.dns[WWW] = { ...worker(`https://${WWW}`), "/version.json": { body: page } };
+  assert.match(
+    passes(older, { ...back, COMMIT: OLDER }).log,
+    /::warning::the version served names no commit/,
+  );
+  older.dns[WWW] = { ...older.dns[WWW], "/api/health": { body: page } };
+  fails(older, "not this Worker", { ...back, COMMIT: OLDER });
+  // One whose commit Cloudflare does not hold: nothing to compare, and said.
+  assert.match(passes(live(), { ...back, COMMIT: "" }).log, /::warning::.* no commit to compare/);
 });
 
 test("a page rewritten on its way is not the built one", () => {
@@ -393,7 +416,65 @@ test("undone, or unset by mistake: a proxied public host without PROD_PUBLIC fai
   silent.dns[WWW] = null;
   const told = run("guard", silent);
   assert.equal(told.status, 0);
-  assert.match(told.log, /::warning::www\.example\.org gives no answer/);
+  assert.match(told.log, /::warning::www\.example\.org gives no clear answer/);
+});
+
+test("undone by half: the other name still proxied is told, its rule answering or not", () => {
+  for (const bare of [redirect(), { ...previous(), "/cdn-cgi/trace": { body: `h=${BARE}\n` } }]) {
+    for (const zone of [rehearsal(), prepared()]) {
+      zone.dns[BARE] = bare;
+      const r = passes(zone, { PREPARED_OK: "true" });
+      assert.match(r.log, /::warning::example\.org is proxied by Cloudflare/);
+      has(r.summary, `| Its other name | \`${BARE}\`: **still proxied** |`);
+    }
+  }
+  // Its record grey: the previous site's own redirect, whatever its status.
+  const grey = rehearsal();
+  grey.dns[BARE] = redirect(308, { "X-Vercel-Id": "cdg1::x" });
+  assert.ok(!passes(grey).log.includes("::warning::"));
+});
+
+test("not public: a public host this Worker serves fails, whatever its trace answers", () => {
+  for (const trace of [{ status: 403 }, { body: page }, { status: 429 }]) {
+    const zone = rehearsal();
+    zone.dns[WWW] = { ...worker(`https://${WWW}`), "/cdn-cgi/trace": trace };
+    fails(zone, "PROD_PUBLIC is not set", {}, "guard");
+  }
+  // An error or a refusal is no proof that the record is grey.
+  for (const status of [403, 429, 502]) {
+    const zone = rehearsal();
+    zone.dns[WWW] = { ...previous(), "/cdn-cgi/trace": { status } };
+    const r = run("guard", zone);
+    assert.equal(r.status, 0, r.log);
+    assert.match(r.log, /::warning::www\.example\.org gives no clear answer/);
+  }
+  // A trace that names another host is not this one's.
+  const other = rehearsal();
+  other.dns[WWW] = { ...previous(), "/cdn-cgi/trace": { body: `h=x.${WWW}\nhh=${WWW}\n` } };
+  assert.match(run("guard", other).log, /^www\.example\.org is DNS only/);
+});
+
+test("a run planned before the switch never ends prepared over the public site", () => {
+  for (const next of [null, previous()]) {
+    const zone = live();
+    zone.dns[NEXT] = next;
+    fails(zone, "PROD_PUBLIC is not set", { PREPARED_OK: "true" });
+  }
+});
+
+test("still: what was planned is deployed, or nothing", () => {
+  const still = (zone: Zone, env: Record<string, string>) => run("still", zone, env);
+  assert.equal(still(rehearsal(), { PUBLIC: "", PUBLIC_NOW: "" }).status, 0);
+  // Public, its record still grey: the switch deploys the API first.
+  assert.equal(still(rehearsal(), { PUBLIC: "true", PUBLIC_NOW: "true" }).status, 0);
+  assert.equal(still(live(), { PUBLIC: "true", PUBLIC_NOW: "true" }).status, 0);
+  for (const [PUBLIC, PUBLIC_NOW] of [
+    ["", "true"],
+    ["true", ""],
+  ]) {
+    fails(rehearsal(), "changed since this run was planned", { PUBLIC, PUBLIC_NOW }, "still");
+  }
+  fails(live(), "PROD_PUBLIC is not set", { PUBLIC: "", PUBLIC_NOW: "" }, "still");
 });
 
 test("the pages, the API and the outlines, as any visitor", () => {
@@ -418,6 +499,7 @@ test("the pages, the API and the outlines, as any visitor", () => {
     "turns every search engine away",
   );
   no({ "http:/": { body: page } }, "Always Use HTTPS");
+  no({ "http:/": { status: 302, location: `https://${WWW}/` } }, "Always Use HTTPS");
   no({ "/api/health": { body: page } }, "/api/health is not the API's answer");
   no({ "/api/health": { status: 502 } }, "/api/health does not answer");
   no({ "/api/places/facets": { status: 403 } }, "PROD_PROXY_SECRET");

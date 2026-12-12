@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  aliasOf,
   checkProductionWorker,
   jsonc,
   routedConfig,
@@ -44,26 +43,18 @@ test("from switch day on: the public host, and the same routes", () => {
   });
   // Setting or losing PROD_PUBLIC changes no route.
   assert.deepEqual(hosts.routes, siteHosts(REHEARSAL).routes);
-  // The bare domain as the public host: www is the other name. No rehearsal
-  // host is needed any more.
-  assert.deepEqual(siteHosts({ PROD_SITE_HOST: "example.org", PROD_PUBLIC: "true" }), {
-    host: "example.org",
-    origin: "https://example.org",
-    public: true,
-    publicHost: "example.org",
-    alias: "www.example.org",
-    routes: ["example.org"],
+  // No rehearsal host is needed any more.
+  assert.deepEqual(siteHosts({ PROD_SITE_HOST: "www.example.org", PROD_PUBLIC: "true" }), {
+    ...hosts,
+    routes: ["www.example.org"],
   });
-  assert.equal(aliasOf("www.example.org"), "example.org");
 });
 
 test("the other name is never routed: the redirect rule answers it", () => {
-  for (const site of ["www.example.org", "example.org"]) {
-    for (const PROD_PUBLIC of ["", "true"]) {
-      const hosts = siteHosts({ ...REHEARSAL, PROD_SITE_HOST: site, PROD_PUBLIC });
-      assert.ok(!hosts.routes.includes(hosts.alias));
-      assert.ok(hosts.routes.includes(site));
-    }
+  for (const PROD_PUBLIC of ["", "true"]) {
+    const hosts = siteHosts({ ...REHEARSAL, PROD_PUBLIC });
+    assert.ok(!hosts.routes.includes(hosts.alias));
+    assert.ok(hosts.routes.includes("www.example.org"));
   }
 });
 
@@ -92,10 +83,14 @@ test("a host is a lowercase name alone, and the rehearsal never takes a public o
       host,
     );
   }
-  assert.throws(
-    () => siteHosts({ PROD_SITE_HOST: "www.org", PROD_PUBLIC: "true" }),
-    /must be a domain or its www host/,
-  );
+  // Another public host would drop the route of the one that serves.
+  for (const host of ["www.org", "example.org", "wwww.example.org", "next.example.org"]) {
+    assert.throws(
+      () => siteHosts({ PROD_SITE_HOST: host, PROD_PUBLIC: "true" }),
+      /must be a domain's www host/,
+      host,
+    );
+  }
   assert.throws(
     () => siteHosts({ PROD_SITE_HOST: "www.example.org" }),
     /PROD_REHEARSAL_HOST is not set/,
@@ -225,6 +220,79 @@ test("production takes no custom domain: wrangler replaces or removes nothing fo
     routedConfig(readFileSync(WRANGLER, "utf8"), ["www.example.org"], ZONE),
   ) as { env: { production: unknown } };
   assert.ok(!JSON.stringify(routed.env.production).includes("custom_domain"));
+});
+
+// The workflow's own lines that tell the phases apart and publish the routes:
+// without one, a deploy or a check would still be green.
+test("the workflow hands the checks their phase, and wrangler the routed config", () => {
+  const workflow = readFileSync(
+    fileURLToPath(new URL("../../.github/workflows/deploy-production.yml", import.meta.url)),
+    "utf8",
+  );
+  const job = (name: string) => {
+    const text = workflow
+      .split(/\n {2}(?=[a-z-]+:\n)/)
+      .find((part) => part.startsWith(`${name}:\n`));
+    assert.ok(text, name);
+    return text;
+  };
+  const step = (name: string, title: string) => {
+    const text = job(name)
+      .split("\n      - ")
+      .find((part) => part.startsWith(`name: ${title}\n`));
+    assert.ok(text, `${name}: ${title}`);
+    return text;
+  };
+  const has = (text: string, ...lines: string[]) => {
+    for (const line of lines) assert.ok(text.split(/\n */).includes(line), `${line}\n${text}`);
+  };
+  has(
+    job("plan"),
+    "public: ${{ steps.hosts.outputs.public }}",
+    "public_host: ${{ steps.hosts.outputs.public_host }}",
+    "origin: ${{ steps.hosts.outputs.origin }}",
+    "routes: ${{ steps.hosts.outputs.routes }}",
+    "if: inputs.target != 'check'",
+  );
+  has(
+    step("plan", "The public host is not public yet"),
+    "if: steps.hosts.outputs.public != 'true'",
+    "run: scripts/deploy/checkProductionSite.sh guard",
+  );
+  // Right before each deploy, whatever waited since the plan.
+  for (const name of ["api", "site"]) {
+    const still = step(name, "Still what was planned");
+    has(
+      still,
+      "PUBLIC: ${{ needs.plan.outputs.public }}",
+      "PUBLIC_NOW: ${{ vars.PROD_PUBLIC }}",
+      "PUBLIC_HOST: ${{ needs.plan.outputs.public_host }}",
+      "run: scripts/deploy/checkProductionSite.sh still",
+    );
+    assert.ok(!/\n *if:/.test(still));
+    const titles = [...job(name).matchAll(/\n {6}- name: (.+)/g)].map((m) => m[1]);
+    assert.equal(titles.indexOf("Deploy") - titles.indexOf("Still what was planned"), 1, name);
+  }
+  assert.match(
+    step("site", "Deploy"),
+    /"\$wrangler" deploy --config wrangler\.production\.json --env production \\\n/,
+  );
+  has(
+    step("site", "Check the site"),
+    "PUBLIC: ${{ needs.plan.outputs.public }}",
+    "PREPARED_OK: ${{ needs.plan.outputs.public != 'true' }}",
+    "UNNAMED_OK: ${{ needs.plan.outputs.worker_version != '' }}",
+    "COMMIT: ${{ needs.plan.outputs.worker_version == '' && needs.plan.outputs.sha || steps.deploy.outputs.commit }}",
+    "run: scripts/deploy/checkProductionSite.sh site",
+  );
+  has(job("check"), "if: inputs.target == 'check'");
+  const check = step("check", "Check the site");
+  has(
+    check,
+    "PUBLIC: ${{ needs.plan.outputs.public }}",
+    "run: scripts/deploy/checkProductionSite.sh site",
+  );
+  assert.ok(!check.includes("PREPARED_OK"));
 });
 
 test("the hosts command: key=value lines for GITHUB_OUTPUT, or one error line and exit 1", () => {

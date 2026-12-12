@@ -11,7 +11,8 @@
 #                          fails if there is none
 #   scaleway.sh deploy     the Serverless Containers namespace and the API
 #                          container, set to $IMAGE; waits until $VERSION
-#                          answers on /health, then prints the container's URL
+#                          answers on /health (and, where ENV_WEB_ORIGIN is
+#                          given, allows it), then prints the container's URL
 #   scaleway.sh prune      keeps the $KEEP_TAGS latest image tags (5 at least),
 #                          deletes older ones
 #
@@ -155,16 +156,26 @@ health_config() {
   if [ -n "${SECRET_PROXY_SECRET:-}" ]; then header_config X-Proxy-Secret "$SECRET_PROXY_SECRET"; fi
 }
 
-# Waits until /health answers with $VERSION.
+# Waits until /health answers with $VERSION and, where it is given, the CORS
+# header of $ENV_WEB_ORIGIN: the version does not tell the old instances from
+# the new ones when a commit is deployed again with other settings.
 wait_version() { # URL
-  local seen
+  local seen origin headers
+  headers=$(mktemp)
   for _ in $(seq 1 30); do
-    seen=$(curl -sS --max-time 10 "$1/health" --config - < <(health_config) 2>/dev/null |
+    : > "$headers"
+    seen=$(curl -sS --max-time 10 -D "$headers" "$1/health" --config - < <(health_config) 2>/dev/null |
       jq -r '.version // empty' 2>/dev/null || true)
-    [ "$seen" = "$VERSION" ] && return 0
+    origin=$(LC_ALL=C awk 'tolower($1) == "access-control-allow-origin:" { print $2; exit }' "$headers" |
+      LC_ALL=C tr -cd 'A-Za-z0-9:/.*-' | cut -c1-160)
+    if [ "$seen" = "$VERSION" ] && [ "${ENV_WEB_ORIGIN:-$origin}" = "$origin" ]; then
+      rm -f "$headers"
+      return 0
+    fi
     sleep 10
   done
-  echo "::warning::$1/health still answers version \"${seen:-nothing}\", not $VERSION" >&2
+  rm -f "$headers"
+  echo "::warning::$1/health still answers version \"${seen:-nothing}\" and allows \"${origin:-nothing}\", not $VERSION and \"${ENV_WEB_ORIGIN:-any}\"" >&2
   return 1
 }
 
@@ -232,7 +243,10 @@ deploy() {
     echo "Redeploying" >&2
     echo '{}' | call POST "$base/containers/$id/redeploy" - >/dev/null
     wait_ready "$id"
-    wait_version "$url"
+    if ! wait_version "$url"; then
+      echo "::error::the container was updated but still serves as before: in Scaleway's console, Redeploy it, then run this again" >&2
+      return 1
+    fi
   fi
   echo "$url"
 }

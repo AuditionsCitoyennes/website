@@ -57,6 +57,11 @@ let registryTags: { name: string; status: string; digest: string }[] = [];
 // Set: /health shows the version only to a call that carries this secret, as
 // production does.
 let healthSecret: string | null = null;
+// The origin the running instances allow, and the one the next ones will: an
+// update brings them up at once, or only a redeploy does, or nothing.
+let allowed = "https://before.example.org";
+let nextAllowed = allowed;
+let rollsOn: "update" | "redeploy" | "nothing" = "update";
 let api = "";
 
 // The fields of CreateContainerRequest and UpdateContainerRequest in
@@ -110,6 +115,7 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const p = url.pathname;
     if (p === "/health") {
       const shown = healthSecret === null || proxySecret === healthSecret;
+      res.setHeader("Access-Control-Allow-Origin", allowed);
       return json(200, shown ? { status: "ok", version: VERSION } : { status: "ok" });
     }
     if (p.endsWith("/registry/v1/regions/fr-par/namespaces")) {
@@ -152,6 +158,13 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       }
       const setting = body?.[created ? "https_connections_only" : "https_connection_only"];
       if (typeof setting === "boolean" && !keepsPlainHttp) httpsOnly = setting;
+      const env = body?.environment_variables as Record<string, string> | undefined;
+      nextAllowed = env?.WEB_ORIGIN ?? nextAllowed;
+      if (rollsOn === "update") allowed = nextAllowed;
+      return json(200, { id: "c1" });
+    }
+    if (p.endsWith("/containers/c1/redeploy") && req.method === "POST") {
+      if (rollsOn === "redeploy") allowed = nextAllowed;
       return json(200, { id: "c1" });
     }
     if (p.endsWith("/containers/c1")) {
@@ -179,6 +192,9 @@ before(async () => {
     `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${curlLog}"\nexec "${real}" "$@"\n`,
   );
   chmodSync(shim, 0o755);
+  const sleep = join(bin, "sleep");
+  writeFileSync(sleep, "#!/bin/sh\n");
+  chmodSync(sleep, 0o755);
 });
 after(() => {
   server.close();
@@ -201,6 +217,8 @@ function standIn(existing: boolean): void {
   keepsPlainHttp = false;
   containerNamespaces = [{ id: "n1", name: "staging" }];
   healthSecret = null;
+  allowed = nextAllowed = "https://before.example.org";
+  rollsOn = "update";
 }
 
 /** Runs the script (the stand-in answers from this process, so not spawnSync). */
@@ -428,6 +446,33 @@ test("deploy: /health is asked with the proxy's secret, which is on no command l
   });
   assert.ok(!r.curlArguments.includes(PROXY_SECRET));
   assert.ok(!(r.stdout + r.stderr).includes(PROXY_SECRET));
+});
+
+test("deploy: the commit that already runs, with another WEB_ORIGIN, waits for it on /health", async () => {
+  const env = { ...CONTAINER_ENV, ENV_WEB_ORIGIN: "https://www.example.org" };
+  const redeploys = () => seen.filter((call) => call.path.endsWith("/redeploy")).length;
+  standIn(true);
+  const rolled = await run("deploy", env);
+  assert.equal(rolled.status, 0, rolled.stderr);
+  assert.equal(redeploys(), 0);
+  // The update left the old instances serving: rolled over once.
+  standIn(true);
+  rollsOn = "redeploy";
+  const again = await run("deploy", env);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.stdout.trim(), api);
+  assert.equal(redeploys(), 1);
+  assert.match(
+    again.stderr,
+    /allows "https:\/\/before\.example\.org", not .* and "https:\/\/www\.example\.org"/,
+  );
+  standIn(true);
+  rollsOn = "nothing";
+  const stuck = await run("deploy", env);
+  assert.equal(stuck.status, 1);
+  assert.equal(stuck.stdout, "");
+  assert.equal(redeploys(), 1);
+  assert.match(stuck.stderr, /::error::the container was updated but still serves as before/);
 });
 
 test("image: the tag's image by its digest, at the registry's endpoint", async () => {

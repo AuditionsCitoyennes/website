@@ -5,6 +5,10 @@
 #   checkProductionSite.sh guard
 #       Before the switch, or after its undo: fails if $PUBLIC_HOST is proxied
 #       by Cloudflare while PROD_PUBLIC is not set.
+#   checkProductionSite.sh still
+#       Before a deploy changes anything: fails if PROD_PUBLIC ($PUBLIC_NOW) is
+#       no longer what the run was planned with ($PUBLIC), then as guard unless
+#       public. A job may start long after its plan (an approval, a re-run).
 #   checkProductionSite.sh site
 #       $ORIGIN is served by this Worker: its pages, its version, its API, its
 #       outline build; from the switch on ($PUBLIC is "true"), the public
@@ -23,8 +27,9 @@
 # Cloudflare always proxies), COMMIT (the commit it must serve, 7 characters at
 # least; empty: any), INDEX (the built index.html, which / must answer byte for
 # byte; optional), BUILD (the outline build it must serve; optional),
-# PREPARED_OK ("true": a record still DNS only is a warning, not a failure;
-# refused once PUBLIC), TRIES (10 s apart), TITLE, WORKER and ROUTES (for the
+# UNNAMED_OK ("true", for a rollback: a version from before /version.json is
+# taken, if the API answers), PREPARED_OK ("true": a record still DNS only is a
+# warning, not a failure; refused once PUBLIC), TRIES (10 s apart), TITLE, WORKER and ROUTES (for the
 # summary), RUNNER_TEMP, GITHUB_STEP_SUMMARY.
 set -euo pipefail
 
@@ -64,22 +69,31 @@ served() {
     head -n 1 || true
 }
 
-# HOST: "proxied" by Cloudflare (which answers /cdn-cgi/trace itself on every
-# proxied name), "elsewhere" (DNS only, and something answers), or "silent".
+# HOST: "proxied" by Cloudflare (this Worker answers, or Cloudflare itself on
+# /cdn-cgi/trace, as on every proxied name), "elsewhere" (DNS only, and
+# something answers), or "unclear" (no answer, or only refusals and errors).
 where() {
   local host=$1 code try
+  if [ -n "$(served "$host")" ]; then
+    echo proxied
+    return
+  fi
   for try in 1 2 3; do
     code=$(status "https://$host/cdn-cgi/trace")
     if [ "$code" != 000 ] && LC_ALL=C grep -aqxF "h=$host" "$tmp/body"; then
       echo proxied
       return
-    elif [ "$code" != 000 ]; then
-      echo elsewhere
-      return
     fi
+    case $code in
+      000 | 403 | 429 | 5??) ;;
+      *)
+        echo elsewhere
+        return
+        ;;
+    esac
     [ "$try" = 3 ] || sleep 5
   done
-  echo silent
+  echo unclear
 }
 
 guard() {
@@ -88,8 +102,14 @@ guard() {
       fail "$PUBLIC_HOST is proxied by Cloudflare and PROD_PUBLIC is not set. The site is public: gh variable set PROD_PUBLIC --body true. It is undone: its record back to DNS only, then wait 5 minutes (docs/production.md)"
       ;;
     elsewhere) echo "$PUBLIC_HOST is DNS only: not served by this Worker" ;;
-    *) echo "::warning::$PUBLIC_HOST gives no answer: proxied by Cloudflare or not, this cannot tell" ;;
+    *) echo "::warning::$PUBLIC_HOST gives no clear answer: proxied by Cloudflare or not, this cannot tell" ;;
   esac
+}
+
+still() {
+  [ "$PUBLIC_NOW" = "$PUBLIC" ] ||
+    fail "PROD_PUBLIC changed since this run was planned: start a new run, not a re-run of this one's jobs"
+  [ -n "$PUBLIC" ] || guard
 }
 
 rows=()
@@ -103,6 +123,26 @@ summary() { # HEADING
     echo "|---|---|"
     printf '%s\n' "${rows[@]}"
   } >> "$GITHUB_STEP_SUMMARY"
+}
+
+# What the public host's other name answers: its status and where it sends in
+# $moved, its headers in $tmp/moved.headers.
+ask_alias() { # [CURL OPTIONS...]
+  : > "$tmp/moved.headers"
+  moved=$(get -s --max-time 10 -o /dev/null -D "$tmp/moved.headers" -w '%{http_code} %{redirect_url}' "$@" \
+    "https://$ALIAS/temoignages?from=deploy" || true)
+}
+# The previous site's own redirect is a 307, and says x-vercel-id.
+by_previous() { LC_ALL=C grep -aqi '^x-vercel-id:' "$tmp/moved.headers"; }
+
+# Before the switch, and once undone, that name is DNS only too: an undo may
+# leave it behind.
+alias_left() {
+  ask_alias
+  if [ "$(where "$ALIAS")" = proxied ] || { [[ "$moved" =~ ^30[18]\  ]] && ! by_previous; }; then
+    echo "::warning::$ALIAS is proxied by Cloudflare and the site is not public: its record back to DNS only finishes an undo (docs/production.md)"
+    row "Its other name" "\`$ALIAS\`: **still proxied**"
+  fi
 }
 
 # What Cloudflare's edge answers for a host whose record does not send
@@ -122,7 +162,7 @@ edge_of() { # HOST
   fi
 }
 edge() { # HOST...
-  local host moved
+  local host
   edge_ip=$(get -s --max-time 10 -o /dev/null -w '%{remote_ip}' "https://$EDGE_HOST/" || true)
   edge_ip=$(only "$edge_ip" '0-9.')
   if [ -z "$edge_ip" ]; then
@@ -130,8 +170,7 @@ edge() { # HOST...
     return
   fi
   for host in "$@"; do edge_of "$host"; done
-  moved=$(get -s --max-time 10 -o /dev/null -w '%{http_code} %{redirect_url}' \
-    --resolve "$ALIAS:443:$edge_ip" "https://$ALIAS/temoignages?from=deploy" || true)
+  ask_alias --resolve "$ALIAS:443:$edge_ip"
   row "\`$ALIAS\` at Cloudflare's edge" "\`$(only "$moved" 'A-Za-z0-9 :/?=._-')\` (the redirect rule: 301)"
 }
 
@@ -156,15 +195,12 @@ problem() {
     return
   fi
   version=$(served "$HOST")
-  if [ -z "$COMMIT" ]; then
-    # Any version, as long as it is this Worker's.
-    if [ -z "$version" ] && ! get -sf --max-time 20 "$ORIGIN/api/health" | jq -e '.status == "ok"' > /dev/null 2>&1; then
+  if [ -z "$version" ]; then
+    if [ -n "$COMMIT" ] && [ "$UNNAMED_OK" != true ]; then
+      echo "$ORIGIN/version.json names no commit: not the version deployed"
+    elif ! get -sf --max-time 20 "$ORIGIN/api/health" | jq -e '.status == "ok"' > /dev/null 2>&1; then
       echo "$ORIGIN answers neither /version.json nor the API: not this Worker"
     fi
-    return
-  fi
-  if [ -z "$version" ]; then
-    echo "$ORIGIN/version.json names no commit: not the version deployed"
   elif [[ "$version" != "$COMMIT"* ]]; then
     echo "$ORIGIN serves the commit $version, not $COMMIT"
   elif [ -n "$INDEX" ] && ! cmp -s "$tmp/index" "$INDEX"; then
@@ -182,6 +218,8 @@ site() {
       row "Commit deployed" "\`${COMMIT:-?}\`"
       [ -z "$WORKER" ] || row "Worker version made current (a site rollback's worker_version)" "\`$WORKER\`"
       [ -z "$ROUTES" ] || row Routes "$ROUTES"
+      guard
+      alias_left
       edge "$HOST" "$PUBLIC_HOST"
       summary "Production site prepared, not live"
       return
@@ -198,8 +236,11 @@ site() {
   done
   [ -z "$why" ] || fail "$why"
   [ -n "$version" ] || echo "::warning::the version served names no commit (it was deployed before /version.json)"
+  if [ "$UNNAMED_OK" = true ] && [ -z "$COMMIT" ]; then
+    echo "::warning::the Worker version rolled back to has no commit to compare with the one served"
+  fi
 
-  local page robots moved expected code allowed http
+  local page robots expected code allowed http
   for path in / /temoignages; do
     page=$(get -sSf --max-time 10 -D "$tmp/page.headers" "$ORIGIN$path") || page=""
     grep -q '<div id="app"' <<< "$page" || fail "$ORIGIN$path is not the app's page"
@@ -246,18 +287,16 @@ site() {
   [ -z "$ROUTES" ] || row Routes "$ROUTES"
   if [ "$PUBLIC" = true ]; then
     # The public host's other name sends to it for good, path and query kept,
-    # by the redirect rule: the previous site's own redirect is a 307, and
-    # says x-vercel-id.
+    # by the redirect rule.
     expected="$ORIGIN/temoignages?from=deploy"
     for try in $(seq 1 "$TRIES"); do
-      moved=$(get -s --max-time 10 -o /dev/null -D "$tmp/moved.headers" -w '%{http_code} %{redirect_url}' \
-        "https://$ALIAS/temoignages?from=deploy" || true)
+      ask_alias
       [[ "$moved" == "301 $expected" || "$moved" == "308 $expected" ]] && break
       [ "$try" = "$TRIES" ] || sleep 10
     done
     [[ "$moved" == "301 $expected" || "$moved" == "308 $expected" ]] ||
       fail "$ORIGIN is live, but https://$ALIAS answers \"$(only "$moved" 'A-Za-z0-9 :/?=._-')\", not a permanent redirect to $expected: its cloud, and the redirect rule (docs/production.md)"
-    if grep -aqi '^x-vercel-id:' "$tmp/moved.headers"; then
+    if by_previous; then
       fail "$ORIGIN is live, but https://$ALIAS is redirected by the previous site, not by the redirect rule (docs/production.md)"
     fi
     row "Redirected to it" "\`$ALIAS\`"
@@ -265,6 +304,7 @@ site() {
   else
     guard
     row "Public host" "\`$PUBLIC_HOST\`: not this site"
+    alias_left
     edge "$PUBLIC_HOST"
     summary "${TITLE:-Production site}: rehearsal host live"
   fi
@@ -274,9 +314,13 @@ HOST_RE='^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$'
 [[ "${PUBLIC_HOST:-}" =~ $HOST_RE ]] || fail "PUBLIC_HOST is not a host"
 case "${1:-}" in
   guard) guard ;;
+  still)
+    PUBLIC=${PUBLIC:-} PUBLIC_NOW=${PUBLIC_NOW:-}
+    still
+    ;;
   site)
     PUBLIC=${PUBLIC:-} COMMIT=${COMMIT:-} INDEX=${INDEX:-} BUILD=${BUILD:-}
-    PREPARED_OK=${PREPARED_OK:-} TRIES=${TRIES:-45} WORKER=${WORKER:-} ROUTES=${ROUTES:-}
+    UNNAMED_OK=${UNNAMED_OK:-} PREPARED_OK=${PREPARED_OK:-} TRIES=${TRIES:-45} WORKER=${WORKER:-} ROUTES=${ROUTES:-}
     [[ "${ORIGIN:-}" == https://* && "${ORIGIN#https://}" =~ $HOST_RE ]] || fail "ORIGIN is not an https origin"
     [[ "${ALIAS:-}" =~ $HOST_RE ]] || fail "ALIAS is not a host"
     [[ "${EDGE_HOST:-}" =~ $HOST_RE ]] || fail "EDGE_HOST is not a host"
@@ -287,7 +331,7 @@ case "${1:-}" in
     site
     ;;
   *)
-    echo "usage: checkProductionSite.sh guard|site" >&2
+    echo "usage: checkProductionSite.sh guard|still|site" >&2
     exit 2
     ;;
 esac
