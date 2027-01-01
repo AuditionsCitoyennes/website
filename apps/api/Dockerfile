@@ -11,7 +11,7 @@
 # the base image's new digest (.github/dependabot.yml); both stages name the
 # same one.
 
-FROM node:24-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS build
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS build
 WORKDIR /repo
 # Manifests first, so the dependency layer is reused while only code changes.
 COPY package.json package-lock.json ./
@@ -23,7 +23,7 @@ COPY apps/api apps/api
 COPY packages/shared packages/shared
 RUN npm run build --workspace=@ac/api
 
-FROM node:24-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 ENV NODE_ENV=production \
     PORT=8080
 WORKDIR /repo
