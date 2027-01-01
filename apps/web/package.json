@@ -26,10 +26,10 @@
   "devDependencies": {
     "@types/earcut": "^3.2.4",
     "@types/geojson": "^7946.0.16",
-    "@types/node": "^22.20.0",
-    "@vitejs/plugin-vue": "^6.0.10",
+    "@types/node": "^22.20.8",
+    "@vitejs/plugin-vue": "^6.1.2",
     "typescript": "^5.8.3",
-    "vite": "^8.3.5",
+    "vite": "^8.4.6",
     "vue-tsc": "^2.1.10"
   }
 }
